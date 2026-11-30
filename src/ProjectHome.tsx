@@ -217,6 +217,12 @@ export function ProjectHome({repo}:{repo:string}){
           <label className={chosenDepth==='quick'?'selected':''}><input type="radio" name="depth" checked={chosenDepth==='quick'} onChange={()=>setDepth('quick')}/><strong>Quick</strong><span>~1 min per file · good for a first look</span></label>
           <label className={chosenDepth==='thorough'?'selected':''}><input type="radio" name="depth" checked={chosenDepth==='thorough'} onChange={()=>setDepth('thorough')}/><strong>Thorough</strong><span>~2–4 min per file · also tests the parts a quick check misses</span></label>
         </fieldset>
+        <div className="test-types" aria-label="Types of testing included">
+          <span className="test-types-title">Included:</span>
+          {[['Unit','each function on its own'],['Integration','parts working together'],['Boundary','values at the limits'],['Negative','wrong or missing input'],
+            ['Fault','simulated failures'],['Regression','re-check after every change'],['White-box','built from your code']].map(([t,h])=><span key={t} className="type-chip" title={h}>✓ {t}</span>)}
+          {chosenDepth==='thorough'&&<span className="type-chip extra" title="extra tests for code the first tests did not reach">✓ Coverage gaps</span>}
+        </div>
         <button className={'button '+(drafts.length?'secondary':'primary-cta')} disabled={!!actionBusy||!!job} onClick={handleAutoPipeline}>
           {job?'Working…':profile?.environment?'Generate new tests':'Start: generate tests'}
         </button>

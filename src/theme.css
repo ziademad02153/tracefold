@@ -193,3 +193,7 @@ pre, .test-code { background: #0f1115; color: #e5e7eb; border-radius: var(--radi
 .depth-choice label { flex: 0 1 auto; margin: 0; font-weight: 400; }
 .behaviour-list input[type="radio"], .deletion-counts input[type="radio"] { flex: none !important; min-width: 0 !important; width: 16px !important; padding: 0 !important; }
 .depth-legend { width: 100%; font-size: 14px; font-weight: 650; color: var(--ink); margin-bottom: 6px; padding: 0; }
+.test-types { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; width: 100%; margin: 0 0 14px; }
+.test-types-title { font-size: 13px; color: var(--subtle); font-weight: 650; margin-right: 2px; }
+.type-chip { font-size: 12px; font-weight: 600; color: var(--success); background: var(--success-soft); border: 1px solid var(--success-line); border-radius: 999px; padding: 3px 10px; cursor: help; }
+.type-chip.extra { color: var(--accent-strong); background: var(--accent-soft); border-color: #b6e6f7; }
