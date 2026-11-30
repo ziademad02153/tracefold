@@ -252,3 +252,64 @@ class SuiteCheckTests(unittest.TestCase):
         self.assertEqual([r['test'] for r in result['removed_leaky_tests']], ['test_activate'])
         self.assertNotIn('test_activate', files[0]['content'])
         self.assertEqual(result['still_interfering'], [])
+
+
+class CrashNoteTests(unittest.TestCase):
+    def test_native_crash_points_at_project_hardware_code(self):
+        from providers.python_quality import crash_note
+        detail = ('Windows fatal exception: access violation\n\nCurrent thread (most recent call first):\n'
+                  '  File "C:\\x\\site-packages\\nidaqmx\\task.py", line 90 in __init__\n'
+                  '  File "E:\\p\\main.py", line 1028 in _connect_daq\n'
+                  '  File "E:\\p\\main.py", line 415 in __init__\n'
+                  '  File "E:\\Tracefold\\providers\\repository_executor.py", line 166 in <module>\n')
+        note = crash_note(detail)
+        self.assertIn('_connect_daq (main.py:1028)', note)
+        self.assertNotIn('nidaqmx', note.split('inside')[1].split('.')[0])
+        self.assertIsNone(crash_note('E assert 1 == 2'))
+
+
+class CommonModeTests(unittest.TestCase):
+    def test_identical_product_errors_across_tests_are_a_setup_defect(self):
+        from providers.python_quality import common_mode
+        err = 'E ValueError: not enough values to unpack (expected 2, got 0)\n\nmain.py:415: ValueError'
+        outcome = {'results': {f't{i}': {'status': 'failed', 'detail': err} for i in range(4)}}
+        outcome['results']['t9'] = {'status': 'failed', 'detail': 'E assert 1 == 2\n\nt.py:3: AssertionError'}
+        found = common_mode(outcome)
+        self.assertEqual(sorted(found), ['t0', 't1', 't2', 't3'])
+        self.assertEqual(common_mode({'results': {'a': {'status': 'failed', 'detail': err}}}), {})
+
+
+class RepairFailureTests(unittest.TestCase):
+    def test_failed_repair_keeps_working_tests(self):
+        path = 'tests/test_tracefold_calc_ab12.py'
+        def trial(files, select=None):
+            code = files[0]['content']
+            results = {'test_add_small': {'status': 'passed', 'detail': ''}}
+            if 'def test_add_broken' in code:
+                results['test_add_broken'] = {'status': 'failed', 'detail': f'E TypeError: x\n\n{path}:9: TypeError'}
+            results['test_add_wrong_expectation'] = {'status': 'passed', 'detail': ''}
+            return {'results': results, 'collection_error': None}
+        def failing_repair(code, broken):
+            raise ProviderError('model returned an empty file')
+        code, record = self_check(path, CODE, trial, failing_repair, {}, Policy())
+        self.assertIn('def test_add_small', code)
+        self.assertNotIn('def test_add_broken', code)
+        self.assertEqual([d['test'] for d in record['dropped']], ['test_add_broken'])
+
+
+class CrashIsolationTests(unittest.TestCase):
+    def test_tests_that_crash_the_process_are_isolated_and_removed(self):
+        path = 'tests/test_tracefold_gui_ab12.py'
+        code = 'def test_window():\n    assert open_window()\n\ndef test_label():\n    assert 1 == 1\n'
+        crash = 'Windows fatal exception: access violation\n  File "E:\\p\\main.py", line 1028 in _connect_daq\n'
+        def trial(files, select=None):
+            text = files[0]['content']
+            runs_window = 'def test_window' in text and (select is None or select[0].endswith('::test_window'))
+            if runs_window:
+                return {'results': {}, 'collection_error': crash}
+            names = [select[0].split('::')[1]] if select else ['test_label']
+            return {'results': {n: {'status': 'passed', 'detail': ''} for n in names}, 'collection_error': None}
+        result, record = self_check(path, code, trial, lambda c, b: c, {}, Policy())
+        self.assertNotIn('def test_window', result)
+        self.assertIn('def test_label', result)
+        self.assertIn('crashes the test process', record['dropped'][0]['reason'])

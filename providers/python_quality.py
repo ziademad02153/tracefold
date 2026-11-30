@@ -36,7 +36,13 @@ def model_call(schema, messages, seconds, num_predict=8192, role='test_model', t
             with build_opener(ProxyHandler({})).open(request, timeout=max(10, seconds)) as response:
                 raw = response.read(600001)
             break
-        except (URLError, OSError, TimeoutError) as failure:  # the shared server occasionally resets connections
+        except TimeoutError as failure:
+            raise ProviderError(f'The AI took longer than {int(max(10, seconds))} s to answer. The file may be too large for one '
+                                'request; select fewer modules or a faster model, then retry.') from failure
+        except (URLError, OSError) as failure:  # the shared server occasionally resets connections
+            if isinstance(getattr(failure, 'reason', None), TimeoutError):
+                raise ProviderError(f'The AI took longer than {int(max(10, seconds))} s to answer. The file may be too large for one '
+                                    'request; select fewer modules or a faster model, then retry.') from failure
             last = failure
             if attempt < 2:
                 report('model', f'The company model server did not answer; retrying in {(3, 12)[attempt]} s…')
@@ -54,6 +60,23 @@ def model_call(schema, messages, seconds, num_predict=8192, role='test_model', t
 def _escaped(text):
     """Look-alike characters (Greek mu vs micro sign, Cyrillic vs Latin) are invisible to a reader; show code points."""
     return text.encode('ascii', 'backslashreplace').decode() if any(ord(c) > 127 for c in text) else 'same as diagnostic (ASCII only)'
+
+
+CRASH_MARKERS = ('Windows fatal exception', 'Fatal Python error', 'Segmentation fault', 'access violation')
+FRAME = re.compile(r'File "([^"]+)", line (\d+) in (\S+)')
+
+
+def crash_note(detail):
+    """Explain a native crash in terms of the project's own code, so a repair knows what to fake."""
+    if not any(marker in (detail or '') for marker in CRASH_MARKERS):
+        return None
+    frames = [(f, l, fn) for f, l, fn in FRAME.findall(detail)
+              if 'site-packages' not in f and 'repository_executor' not in f and 'step_trace' not in f and not f.startswith('<')]
+    where = ' <- '.join(f'{fn} ({PurePosixPath(f.replace(chr(92), "/")).name}:{l})' for f, l, fn in frames[:6]) or 'unknown project code'
+    return ('NATIVE CRASH: the whole test process crashed (not a Python exception) inside ' + where + '. This almost always means '
+            'real hardware, driver or device code ran (no device exists here). In every test, patch the hardware-facing class '
+            'or function named in that chain with unittest.mock.patch BEFORE creating objects that use it (for example patch '
+            'the module\'s DAQ/serial/socket wrapper), and never call methods that open real devices.')
 
 
 def failure_summary(detail):
@@ -237,6 +260,29 @@ ISOLATION_NOTE = ('ORDER-DEPENDENT: this test passes when run alone but fails to
                   'produced by other tests. Original failure: ')
 
 
+COMMON_MODE_NOTE = ('SHARED SETUP DEFECT: this and other tests fail with the identical error inside product code before '
+                    'checking anything, so the shared way they build objects or mocks is wrong (for example a MagicMock '
+                    'returned where a tuple, number or list is expected, or a patched constructor with the wrong return value). '
+                    'Configure mocks with realistic return values matching how the product code uses them. Error: ')
+
+
+def common_mode(outcome, exclude=(), minimum=3):
+    """Many tests failing with one identical non-assertion error point to a shared test-setup mistake, not many bugs."""
+    groups = {}
+    for name, result in outcome['results'].items():
+        if name in exclude or result['status'] not in ('failed', 'error'):
+            continue
+        found = LOCATION.findall(result['detail'] or '')
+        if not found or found[-1][2].split('.')[-1] in ASSERTION_LIKE:
+            continue
+        groups.setdefault(failure_summary(result['detail']), []).append(name)
+    shared = {}
+    for summary, names in groups.items():
+        if len(names) >= minimum:
+            shared.update({n: COMMON_MODE_NOTE + summary for n in names})
+    return shared
+
+
 def order_dependent(path, code, outcome, trial, exclude=(), limit=12):
     """Failing tests that pass on their own depend on other tests' leftovers; treat them as test defects."""
     found = {}
@@ -298,20 +344,39 @@ def self_check(path, code, trial, repair, catalog_modules, policy, tracer=None, 
     and explain the remaining disagreements. Returns (code, record) or raises ProviderError."""
     record = {'path': path, 'rounds': 0, 'repaired': [], 'dropped': [], 'preview': {}}
     ever_broken = set()
+    repair_failed = False
     for round_number in range(MAX_REPAIR_ROUNDS + 1):
         report('self-check', f'Running the draft of {path.split("/")[-1]} against your code (check {round_number + 1})…')
         outcome = trial([{'path': path, 'content': code}])
         broken = {name: result['detail'] for name, result in outcome['results'].items()
                   if test_side_failure(result['status'], result['detail'], path)}
         broken.update(order_dependent(path, code, outcome, trial, exclude=set(broken)))
+        broken.update(common_mode(outcome, exclude=set(broken)))
         if outcome['collection_error']:
-            broken = {'__file__': outcome['collection_error']}
+            note = crash_note(outcome['collection_error'])
+            broken = {'__file__': (note + '\n' if note else '') + outcome['collection_error']}
         if not broken:
             break
         ever_broken.update(name for name in broken if name != '__file__')
-        if round_number == MAX_REPAIR_ROUNDS:
+        if round_number == MAX_REPAIR_ROUNDS or repair_failed:
+            if '__file__' in broken and crash_note(broken['__file__']):
+                # The whole process dies, so run each test in its own process and keep those that do not crash.
+                report('repair', f'Isolating tests that crash the process in {path.split("/")[-1]}…')
+                crashing = []
+                for name in test_names(code):
+                    alone = trial([{'path': path, 'content': code}], select=[path + '::' + name])
+                    if alone['collection_error'] or name not in alone['results']:
+                        crashing.append(name)
+                if crashing and len(crashing) < len(test_names(code)):
+                    reason = 'crashes the test process (it reaches real hardware or driver code; see the crash note)'
+                    record['dropped'] = [{'test': n, 'reason': reason} for n in crashing]
+                    code = remove_tests(code, set(crashing))
+                    outcome = trial([{'path': path, 'content': code}])
+                    if not outcome['collection_error']:
+                        break
             if '__file__' in broken:
-                raise ProviderError('The generated file could not be loaded after repair: ' + failure_summary(broken['__file__']))
+                note = crash_note(broken['__file__'])
+                raise ProviderError('The generated file could not be loaded after repair: ' + (note[:400] if note else failure_summary(broken['__file__'])))
             record['dropped'] = [{'test': name, 'reason': failure_summary(detail)} for name, detail in broken.items()]
             code = remove_tests(code, set(broken))
             if not test_names(code):
@@ -320,7 +385,15 @@ def self_check(path, code, trial, repair, catalog_modules, policy, tracer=None, 
             break
         record['rounds'] = round_number + 1
         report('repair', f'Repairing {len(broken)} broken test(s) in {path.split("/")[-1]}…')
-        code = repair(code, broken)
+        try:
+            repaired = repair(code, broken)
+        except ProviderError:
+            repaired = None
+        if repaired is None or not test_names(repaired):
+            # A failed repair never costs the tests that already work: keep the draft and remove only the broken ones.
+            repair_failed = True
+            continue
+        code = repaired
     record['repaired'] = sorted(ever_broken - {item['test'] for item in record['dropped']})
     record['preview'], verdicts = _assess(path, code, outcome, catalog_modules, policy, tracer)
     # When the judge is certain an expectation contradicts a quoted documented rule, the writer gets one chance to

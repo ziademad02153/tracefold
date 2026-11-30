@@ -55,3 +55,42 @@ Verdicts stay labelled as AI assessments; the reviewer decides.
 - Two libraries with good documentation. Applications with databases, network services or GUIs are untested.
 - Generation takes minutes per module and depends on an unstable shared model server.
 - Docker mode was not exercised; strength and traces are host-virtualenv only.
+
+## Second round: closing the gaps (same day)
+
+### Test strength (humanize, same 76 planted bugs, whole-file sample)
+
+| Change | Tracefold caught |
+|---|---|
+| First draft (round 1) | 67% |
+| + automatic tests for lines the draft never runs, + whole-suite interference check | 75% |
+| + one "write tests for these gaps" round | 76% |
+| + boundary checklist (comparisons against fixed numbers), fresh draft | 75% |
+| humanize's own tests, for reference | 88% |
+
+The 80% target was **not reached**. Progress stopped at about 75–76%. The remaining misses are fine-grained constants inside formatting code (24 hours → "a day", 60 seconds → "a minute", 10²¹ thresholds), which `qwen3-coder:30b` does not reliably pin down even when listed explicitly. The in-app score now counts lines no test runs as misses, so it no longer overstates strength.
+
+### Project kinds
+
+| Project | Result |
+|---|---|
+| FastAPI service (in-memory inventory, local folder) | httpx added automatically; TestClient tests; 17/18 pass after the isolation check repaired an order-dependent test; the remaining failure is correctly marked as a wrong expectation |
+| Microwave tester (PyQt5 + NI-DAQ, local folder) | config, DAQ handler, Excel writer and state machine: 91 tests. `main.py`: no longer crashes Tracefold; tests that open the main window are removed because its constructor connects to the NI-DAQ driver, which crashes without hardware, and the model does not stub it reliably. **The main window is effectively untested.** |
+
+### New safeguards added in this round
+
+- Coverage completion: a second file per module targets lines the first draft never ran.
+- Isolation check: a failing test that passes alone is repaired as order-dependent, not reported as a bug.
+- Whole-suite check: tests that leak state into other files (e.g. an active translation mock) are found and removed.
+- Shared-setup detection: many tests failing with one identical product error are repaired as a test-setup mistake.
+- Native crashes are explained with the project frames involved; if the repair fails, each test runs in its own process and only crashing tests are removed.
+- A failed repair keeps the working tests; scenario bookkeeping mismatches no longer discard files.
+- Large modules: imported helpers are sent as outlines so the module under test fits the model context; timeouts are reported as timeouts.
+- Subprocess output is decoded as UTF-8 (non-ASCII output previously broke result collection).
+- Environments self-heal when their files are removed by cleanup tools; stale locks are released at startup.
+- Plain-language error messages with technical details on demand.
+
+### What would move the remaining numbers
+
+- **Hardware simulation as a platform feature**: stub known device libraries (NI-DAQ, serial, USB, sockets) automatically on hosts without devices, instead of relying on the model to write correct mocks. This is the same capability embedded testing needs, where the hardware abstraction layer (HAL) has to be mocked.
+- A stronger model for gap-filling rounds only (e.g. a larger coder model) where latency allows.

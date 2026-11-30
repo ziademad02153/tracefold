@@ -50,7 +50,7 @@ def find_interpreter(runtime):
     for prefix in candidates:
         try:
             probe = subprocess.run([*prefix, '-c', 'import sys;print(sys.executable)'],
-                                   capture_output=True, text=True, timeout=20)
+                                   capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20)
         except (OSError, subprocess.SubprocessError):
             continue
         if probe.returncode == 0 and probe.stdout.strip():
@@ -96,7 +96,7 @@ def prepare(snapshot, config, policy, root):
     staging = root / ('.b' + uuid4().hex[:6])  # short: Windows paths inside site-packages get long
     log = []
     try:
-        created = subprocess.run([interpreter, '-m', 'venv', str(staging)], capture_output=True, text=True, timeout=120)
+        created = subprocess.run([interpreter, '-m', 'venv', str(staging)], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=120)
         log.append(created.stdout + created.stderr)
         if created.returncode:
             raise ProviderError('Could not create an isolated Python environment.\n' + '\n'.join(log)[-4000:])
@@ -108,19 +108,19 @@ def prepare(snapshot, config, policy, root):
                 build_copy = Path(build_root) / 'src'
                 shutil.copytree(component, build_copy)
                 install.append(str(build_copy))
-            done = subprocess.run(install, capture_output=True, text=True, env=_install_environment(staging),
+            done = subprocess.run(install, capture_output=True, text=True, encoding='utf-8', errors='replace', env=_install_environment(staging),
                                   timeout=max(30, policy.prepare_seconds - 30))
         log.append(done.stdout[-20000:] + done.stderr[-20000:])
         if done.returncode:
             raise ProviderError('Dependency installation failed; the environment was not marked ready.\n' + done.stderr[-6000:])
         listed = subprocess.run([str(python), '-m', 'pip', 'list', '--format=json', '--disable-pip-version-check'],
-                                capture_output=True, text=True, env=test_environment(staging), timeout=60)
+                                capture_output=True, text=True, encoding='utf-8', errors='replace', env=test_environment(staging), timeout=60)
         packages = json.loads(listed.stdout) if listed.returncode == 0 else []
         version = subprocess.run([str(python), '-c', 'import sys;print(sys.version.split()[0])'],
-                                 capture_output=True, text=True, timeout=20).stdout.strip()
+                                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20).stdout.strip()
         generated = build_generated_files(python, component, config) if config.get('install_project') else []
         plugins = subprocess.run([str(python), '-c', 'import importlib.metadata as m,json;print(json.dumps(sorted({e.name for e in m.entry_points(group="pytest11")})))'],
-                                 capture_output=True, text=True, timeout=30)
+                                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30)
         pytest_plugins = [p for p in (json.loads(plugins.stdout) if plugins.returncode == 0 else []) if p not in ('pytest_cov', 'cov')]
         manifest = {'suite_execution_version': 1, 'executor_sha256': identity(Path(__file__).with_name('repository_executor.py').read_text(encoding='utf-8')),
                     'python_version': version, 'python': version, 'interpreter': interpreter,
@@ -145,7 +145,7 @@ def build_generated_files(python, component, config):
     Tests import the snapshot's source first; without these files such imports fail even though the installed
     copy works. They are re-created in each temporary source copy, never written to the snapshot."""
     probe = subprocess.run([str(python), '-c', 'import sysconfig;print(sysconfig.get_paths()["purelib"])'],
-                           capture_output=True, text=True, timeout=20)
+                           capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20)
     if probe.returncode:
         return []
     site = Path(probe.stdout.strip())

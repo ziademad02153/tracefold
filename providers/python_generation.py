@@ -130,11 +130,60 @@ def context_for(snapshot,config,request):
             text=file.read_text(encoding='utf-8')
             examples.append({'path':file.relative_to(root).as_posix(),'source':text[:1500],'truncated':len(text)>1500})
     context={'selected':[{'path':m['id'],'module':m['module'],'public_symbols':m['symbols']} for m in chosen],
-             'sources':[{'path':m['id'],'module':m['module'],'source':m['source'],'sha256':hashlib.sha256(m['source'].encode()).hexdigest()} for m in included.values()],
+             'sources':[_source_entry(m,full=(m in chosen or total<=SOURCE_BUDGET)) for m in included.values()],
              'fixtures':fixtures,'existing_test_examples':examples,'scope':'selected modules, one-hop local imports and bounded test examples'}
     if len(json.dumps(context))>350000:
         raise ProviderError('Combined source/fixture context exceeds the generation budget.')
     return directory,context
+
+
+# Characters of source the model reads in full; above this, imported helper modules are summarised so the module
+# under test still fits the model's context window together with the answer.
+SOURCE_BUDGET=60000
+
+
+def outline(source):
+    """Classes, functions and their signatures and first docstring lines, without bodies."""
+    tree=ast.parse(source)
+    lines=[]
+    def visit(nodes,indent=''):
+        for node in nodes:
+            if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)):
+                doc=(ast.get_docstring(node) or '').strip().splitlines()
+                lines.append(f"{indent}def {node.name}({ast.unparse(node.args)})"+(f"  # {doc[0][:120]}" if doc else ''))
+            elif isinstance(node,ast.ClassDef):
+                doc=(ast.get_docstring(node) or '').strip().splitlines()
+                lines.append(f"{indent}class {node.name}"+(f"  # {doc[0][:120]}" if doc else ''))
+                visit(node.body,indent+'    ')
+            elif isinstance(node,(ast.Assign,ast.AnnAssign)) and not indent:
+                lines.append(ast.unparse(node)[:160])
+    visit(tree.body)
+    return '\n'.join(lines)
+
+
+def boundaries(source,limit=40):
+    """Comparisons against fixed numbers: where off-by-one and wrong-operator bugs hide."""
+    try:
+        tree=ast.parse(source)
+    except SyntaxError:
+        return []
+    lines=source.splitlines()
+    found=[]
+    for node in ast.walk(tree):
+        if isinstance(node,ast.Compare) and any(isinstance(c,ast.Constant) and type(c.value) in (int,float) for c in [node.left,*node.comparators]):
+            found.append({'line':node.lineno,'condition':lines[node.lineno-1].strip()[:140]})
+    unique={item['line']:item for item in found}
+    return [{**item,'instruction':'test exactly at, just below and just above this value'} for item in list(unique.values())[:limit]]
+
+
+def _source_entry(module,full):
+    entry={'path':module['id'],'module':module['module'],'sha256':hashlib.sha256(module['source'].encode()).hexdigest()}
+    if full:
+        entry['source']=module['source']
+    else:
+        entry['outline']=outline(module['source'])
+        entry['note']='Imported helper shown as an outline (signatures only) to fit the context; mock it rather than relying on its internals.'
+    return entry
 
 
 def validate_proposal(snapshot,config,proposal,key):
@@ -249,6 +298,8 @@ SYSTEM_PROMPT = (
     'Every test must pass or fail on its own, in any order: if the module keeps state (module-level collections, counters, '
     'singletons, files) and offers a reset/clear function, call it at the start of every test, and never rely on ids or '
     'counts created by other tests. '
+    'Use boundary_checklist: for each listed comparison against a fixed number, include inputs exactly at, just below and just '
+    'above that value through the public API, with the documented expected result. '
     'Match documented return conventions exactly: if failures are reported by returning an error object, raising, or a falsy '
     'value, assert exactly that (e.g. `assert not result` or `isinstance(result, ErrorType)`), never `is False` unless documented. '
     'SCENARIOS: one per test, same names and order. Each description is a single plain-language sentence a non-programmer can '
@@ -270,7 +321,9 @@ KIND_TIPS = {
            ' GUI CODE: use the `qtbot` fixture from pytest-qt as a test parameter: create the widget, `qtbot.addWidget(w)`, '
            'simulate user actions with `qtbot.mouseClick(button, Qt.MouseButton.LeftButton)` / `qtbot.keyClicks(edit, text)`, '
            'and assert visible state (labels, enabled buttons, emitted signals via qtbot.waitSignal). Never call app.exec(). '
-           'Mock hardware or device libraries with unittest.mock.patch so no real device is touched.'),
+           'If creating a window connects to hardware or services in its constructor (DAQ, serial ports, sockets, cameras), '
+           'patch those classes or connect methods with unittest.mock.patch before constructing the window, in every test, '
+           'because real device drivers crash the process here. Mock hardware or device libraries so no real device is touched.'),
     'async': ('async', ('async def',),
               ' ASYNC CODE: mark coroutine tests with @pytest.mark.asyncio (pytest-asyncio is installed) or run them with asyncio.run.'),
     'cli': ('command line', ('argparse', 'click', 'typer'),
@@ -323,6 +376,7 @@ def _shard(snapshot,config,environment,request,policy,file_path,trial,modules,tr
                  if not (k=='qt' and 'pytest-qt' not in installed) and not (k=='async' and 'pytest-asyncio' not in installed))
     messages=[{'role':'system','content':SYSTEM_PROMPT+(GUI_TIP if is_gui else '')+tips},
               {'role':'user','content':json.dumps({'intent':request['intent'],'context':context,
+                  'boundary_checklist':boundaries(next((m['source'] for m in modules.values() if m['id']==request['selection'][0]),'')),
                   'installed_packages':environment['manifest'].get('packages',[])[:80],'python':environment['manifest'].get('python')})}]
     plan,attempts=_request_plan(messages,policy,started)
     descriptions={case.name:case.description for case in plan.scenarios}

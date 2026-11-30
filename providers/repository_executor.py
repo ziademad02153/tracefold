@@ -116,6 +116,18 @@ if __name__ == '__main__':
     for relative in reversed(config['pythonpath']):
         sys.path.insert(0,str(component/relative))
     os.environ['PYTEST_DISABLE_PLUGIN_AUTOLOAD']='1'
+    import faulthandler
+    faulthandler.enable()  # a hard crash (e.g. inside Qt) still reports where it happened
+    import importlib.util
+    for qt in ('PyQt5','PyQt6','PySide6','PySide2'):
+        # Widgets created without an application object abort the whole process; create it up front (offscreen).
+        if importlib.util.find_spec(qt) is not None:
+            try:
+                widgets=__import__(qt+'.QtWidgets',fromlist=['QApplication'])
+                _tracefold_qt_app=widgets.QApplication.instance() or widgets.QApplication(['tracefold'])
+            except Exception:
+                pass
+            break
     if mode=='trace-generated':
         # Facts for failure analysis: what each step of the named tests actually did.
         sys.path.insert(0,str(Path(__file__).resolve().parent))

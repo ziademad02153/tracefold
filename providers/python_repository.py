@@ -98,13 +98,15 @@ class PythonRepositoryProvider:
                                                      'TRACEFOLD_TMP':str(tmp_dir/'exec')})
         try:
             proc=subprocess.run([str(local_environment.venv_python(venv)),executor_script,label,str(path)],
-                                env=env,capture_output=True,text=True,timeout=policy.run_seconds,cwd=str(tmp_dir))
+                                env=env,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=policy.run_seconds,cwd=str(tmp_dir))
         except subprocess.TimeoutExpired:
             return {'collected':[],'tests':[],'collection_errors':[{'detail':f'{label} exceeded the {policy.run_seconds}s execution limit.'}],'exit_code':3}
         if path.is_file():
             result=json.loads(path.read_text(encoding='utf-8'))
         else:
-            result={'collected':[],'tests':[],'collection_errors':[{'detail':(proc.stderr or 'No native evidence was produced.')[-12000:]}]}
+            output='\n'.join([(proc.stdout or '')[-6000:],(proc.stderr or '')[-6000:]]).strip()
+            result={'collected':[],'tests':[],'collection_errors':[{'detail':f'The test process ended without results (exit code {proc.returncode}). '
+                    +(output or 'It printed nothing; a native crash or a call that exits the process (sys.exit, app.exec) is likely.')}]}
         result['exit_code']=proc.returncode
         return result
 
@@ -169,7 +171,7 @@ class PythonRepositoryProvider:
             env=local_environment.test_environment(venv,{'TRACEFOLD_CONTROL':str(tmp_dir),'TRACEFOLD_SOURCE':str(snapshot.path.resolve()),'TRACEFOLD_TMP':str(tmp_dir/'exec')})
             try:
                 subprocess.run([str(local_environment.venv_python(venv)),str(Path(__file__).with_name('repository_executor.py').resolve()),'trace-generated',str(output)],
-                               env=env,capture_output=True,text=True,timeout=min(60,policy.run_seconds),cwd=str(tmp_dir))
+                               env=env,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=min(60,policy.run_seconds),cwd=str(tmp_dir))
             except subprocess.TimeoutExpired:
                 return {}
             return json.loads(output.read_text(encoding='utf-8')) if output.is_file() else {}
