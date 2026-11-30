@@ -83,7 +83,7 @@ export function ProjectHome({repo}:{repo:string}){
         setActionBusy('Step 1 of 3 · Reading the project and detecting its Python setup…')
         const targetRef = repo.startsWith('local/') ? 'local' : 'main'
         const disc=await api<{source:any;provider_id:string;discovery:any}>('executions/discover',{repo,ref:targetRef,provider_id:'python-pytest',component:'.'},'POST')
-        const defaultCfg = {
+        const defaultCfg = disc.discovery?.recommended_config || {
           component_root:'.',
           runtime:disc.discovery?.recommended_runtime||'3.11',
           requirements_files:disc.discovery?.requirements_files||[],

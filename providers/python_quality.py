@@ -48,6 +48,11 @@ def model_call(schema, messages, seconds, num_predict=8192, role='test_model', t
     return schema.model_validate_json(data['message']['content'])
 
 
+def _escaped(text):
+    """Look-alike characters (Greek mu vs micro sign, Cyrillic vs Latin) are invisible to a reader; show code points."""
+    return text.encode('ascii', 'backslashreplace').decode() if any(ord(c) > 127 for c in text) else 'same as diagnostic (ASCII only)'
+
+
 def failure_summary(detail):
     lines = [line.strip() for line in (detail or '').splitlines() if line.strip()]
     for line in reversed(lines):
@@ -85,6 +90,36 @@ def remove_tests(code, names):
     return ''.join(lines)
 
 
+def unchecked_tests(code):
+    """Tests that would not detect anything: no assertion and no expected exception, or hidden by skip/xfail."""
+    problems = {}
+    for node in ast.parse(code).body:
+        if not (isinstance(node, ast.FunctionDef) and node.name.startswith('test_')):
+            continue
+        if any(isinstance(n, ast.Attribute) and n.attr in {'skip', 'skipif', 'xfail'} for d in node.decorator_list for n in ast.walk(d)):
+            problems[node.name] = 'hidden by skip/xfail'
+            continue
+        asserts = any(isinstance(n, ast.Assert) and not isinstance(n.test, ast.Constant) for n in ast.walk(node))
+        raises = any(isinstance(n, ast.Call) and ((isinstance(n.func, ast.Attribute) and n.func.attr == 'raises')
+                                                  or (isinstance(n.func, ast.Name) and n.func.id == 'raises')) for n in ast.walk(node))
+        if not asserts and not raises:
+            problems[node.name] = 'checks nothing (no assertion or expected exception)'
+    return problems
+
+
+def finalize(path, code, record):
+    """Remove tests that cannot detect a defect, recording why, instead of rejecting the whole file."""
+    problems = unchecked_tests(code)
+    if problems:
+        code = remove_tests(code, set(problems))
+        if record is not None:
+            record['dropped'] = record.get('dropped', []) + [{'test': n, 'reason': why} for n, why in problems.items()]
+            record['preview'] = {n: v for n, v in record.get('preview', {}).items() if n not in problems}
+    if not test_names(code):
+        raise ProviderError(f'No usable test remained in {path.split("/")[-1]}.')
+    return code
+
+
 def test_names(code):
     return [node.name for node in ast.parse(code).body if isinstance(node, ast.FunctionDef) and node.name.startswith('test_')]
 
@@ -112,8 +147,13 @@ TRIAGE_PROMPT = (
     'code_does: what the product code actually does for that same sequence (trace it in the source). '
     'execution_trace, when present, records what every step of the test really returned and the object state before each line. '
     'It is ground truth: trust it over comments or variable names in the test (a comment saying "turns heater on" may be wrong). '
+    'diagnostic_escaped shows non-ASCII characters as code points; when expected and actual text look identical, compare it '
+    'and the documented examples character by character (for example \\u03bc Greek mu versus \\xb5 micro sign). '
     'requirement: quote the sentence(s) from the documentation, docstrings or comments that govern this exact sequence, '
     'or write "none found". Pay attention to conditions such as "until", "unless", "only when", and to the order of steps. '
+    'Documented examples (docstring lines such as ">>> f(x)" followed by the output) are part of the requirement: when the '
+    'code returns exactly what a documented example shows for that input, the code is right and a test expecting anything '
+    'else is a wrong_expectation, even if another convention seems more standard. '
     'verdict: "code_bug" ONLY if the quoted requirement, applied to the exact sequence, demands the outcome the test asserts and the code does otherwise. '
     '"wrong_expectation" if the requirement (or the code\'s evident design when none is found) allows what the code does, if the test performs '
     'steps the requirement does not describe, or if the test invents API or values. "unclear" if no requirement governs the sequence and intent is ambiguous. '
@@ -137,6 +177,7 @@ def triage(source_context, files, failures, seconds, traces=None):
         content = next((f['content'] for f in files if f['path'] == path), '')
         payload = {'test_file': {'path': path, 'source': content[:60000]}, 'product_sources': source_context,
                    'failures': [{'test': f['test'], 'diagnostic': (f['detail'] or '')[-3000:],
+                                 'diagnostic_escaped': _escaped((f['detail'] or '')[-3000:]),
                                  'execution_trace': traces.get(f['path'] + '::' + f['test'], 'not available')[:6000]} for f in group]}
         messages = [{'role': 'system', 'content': TRIAGE_PROMPT}, {'role': 'user', 'content': json.dumps(payload)}]
         try:
@@ -171,7 +212,23 @@ def source_context_for(catalog_modules, code, limit=60000):
     return sources
 
 
-def self_check(path, code, trial, repair, catalog_modules, policy, tracer=None):
+def _assess(path, code, outcome, catalog_modules, policy, tracer):
+    preview, failing = {}, []
+    for name, result in outcome['results'].items():
+        preview[name] = {'status': result['status'], 'summary': failure_summary(result['detail']) if result['status'] != 'passed' else ''}
+        if result['status'] in ('failed', 'error'):
+            failing.append({'test': name, 'path': path, 'detail': result['detail']})
+    verdicts = []
+    if failing:
+        files = [{'path': path, 'content': code}]
+        traces = tracer(files, failing) if tracer else {}
+        verdicts = triage(source_context_for(catalog_modules, code), files, failing, policy.generation_seconds, traces)['items']
+        for verdict in verdicts:
+            preview[verdict['test']].update({key: verdict[key] for key in ('verdict', 'confidence', 'explanation')})
+    return preview, verdicts
+
+
+def self_check(path, code, trial, repair, catalog_modules, policy, tracer=None, correct=None):
     """Run a generated file, repair tests that crash in their own code, drop what cannot be repaired,
     and explain the remaining disagreements. Returns (code, record) or raises ProviderError."""
     record = {'path': path, 'rounds': 0, 'repaired': [], 'dropped': [], 'preview': {}}
@@ -199,17 +256,29 @@ def self_check(path, code, trial, repair, catalog_modules, policy, tracer=None):
         report('repair', f'Repairing {len(broken)} broken test(s) in {path.split("/")[-1]}…')
         code = repair(code, broken)
     record['repaired'] = sorted(ever_broken - {item['test'] for item in record['dropped']})
-    failing = []
-    for name, result in outcome['results'].items():
-        record['preview'][name] = {'status': result['status'], 'summary': failure_summary(result['detail']) if result['status'] != 'passed' else ''}
-        if result['status'] in ('failed', 'error'):
-            failing.append({'test': name, 'path': path, 'detail': result['detail']})
-    if failing:
-        files = [{'path': path, 'content': code}]
-        traces = tracer(files, failing) if tracer else {}
-        verdicts = triage(source_context_for(catalog_modules, code), files, failing, policy.generation_seconds, traces)
-        for verdict in verdicts['items']:
-            record['preview'][verdict['test']].update({key: verdict[key] for key in ('verdict', 'confidence', 'explanation')})
+    record['preview'], verdicts = _assess(path, code, outcome, catalog_modules, policy, tracer)
+    # When the judge is certain an expectation contradicts a quoted documented rule, the writer gets one chance to
+    # align that test with the rule. Accepted only if nothing else changes; every change is listed for the reviewer.
+    candidates = [v for v in verdicts if v['verdict'] == 'wrong_expectation' and v['confidence'] == 'high'
+                  and v.get('requirement', '').strip().lower() not in ('', 'none found', 'none')]
+    record['corrected_to_spec'] = []
+    if correct and candidates:
+        report('correct', f'Aligning {len(candidates)} test(s) with the documented rules in {path.split("/")[-1]}…')
+        try:
+            proposed = correct(code, candidates)
+            if set(test_names(proposed)) == set(test_names(code)):
+                retry = trial([{'path': path, 'content': proposed}])
+                before = {n: r['status'] for n, r in outcome['results'].items()}
+                after = {n: r['status'] for n, r in retry['results'].items()}
+                targeted = {c['test'] for c in candidates}
+                untouched_stable = all(after.get(n) == s for n, s in before.items() if n not in targeted)
+                fixed = [c for c in candidates if after.get(c['test']) == 'passed']
+                if not retry['collection_error'] and untouched_stable and fixed:
+                    code, outcome = proposed, retry
+                    record['preview'], _ = _assess(path, code, outcome, catalog_modules, policy, tracer)
+                    record['corrected_to_spec'] = [{'test': c['test'], 'rule': c['requirement'][:400], 'reason': c['explanation'][:400]} for c in fixed]
+        except (ProviderError, ValueError, SyntaxError):
+            pass  # keep the original draft and its verdicts for the reviewer
     return code, record
 
 
@@ -218,6 +287,12 @@ REPAIR_INSTRUCTION = (
     'name that does not exist, calling the API with the wrong signature, misconfigured mocks. Fix ONLY the listed tests using the '
     'real API shown in the sources. Keep every other test byte-for-byte identical. Never weaken or change an expected value just '
     'to make a test pass; if the intended behaviour cannot be tested correctly, remove that test and its scenario. '
+    'Return the complete file in the same JSON schema.')
+
+SPEC_INSTRUCTION = (
+    'An independent reviewer found that the listed tests contradict the module\'s documented rules. For each, the governing '
+    'rule is quoted. Rewrite ONLY those tests so their expectations follow the quoted rule exactly (watch strict versus '
+    'inclusive boundaries and the order of steps). Keep every other test byte-for-byte identical and keep all test names. '
     'Return the complete file in the same JSON schema.')
 
 CORRECTION_INSTRUCTION = (

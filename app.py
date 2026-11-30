@@ -91,7 +91,12 @@ async def protect_workspace_deletion(request, call_next):
                 return await call_next(request)
         except HTTPException as error:
             return JSONResponse(status_code=error.status_code, content={'detail': error.detail})
-    return await call_next(request)
+    response = await call_next(request)
+    if not request.url.path.startswith(('/api/', '/assets/')):
+        # The page shell must be revalidated so users get a new build after an update;
+        # hashed /assets files stay cacheable.
+        response.headers['Cache-Control'] = 'no-cache'
+    return response
 
 
 class ConnectRepository(BaseModel):

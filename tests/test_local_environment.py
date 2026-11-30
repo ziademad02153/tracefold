@@ -68,3 +68,33 @@ class LocalEnvironmentIntegrationTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class RecommendedSetupTests(unittest.TestCase):
+    def test_package_installs_test_extra_and_keeps_source_first(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'src/pkg').mkdir(parents=True)
+            (root / 'src/pkg/__init__.py').write_text('')
+            (root / 'docs').mkdir()
+            (root / 'docs/requirements.txt').write_text('mkdocs\n')
+            (root / 'requirements-mypy.txt').write_text('mypy\npytest\n')
+            (root / 'pyproject.toml').write_text('[project]\nname="pkg"\nversion="1"\n[project.optional-dependencies]\ntests=["pytest>=8"]\n')
+            info = PythonRepositoryProvider(mode='local').discover(Snapshot('o/r', 'a', root, 'h', 4), '.')
+            config = info['recommended_config']
+            self.assertTrue(config['install_project'])
+            self.assertEqual(config['extras'], ['tests'])
+            self.assertEqual(config['requirements_files'], [])  # docs and type-checker files are not runtime dependencies
+            self.assertEqual(config['pythonpath'], ['src'])
+            self.assertEqual(config['packages'], [])  # the test extra already declares pytest
+
+    def test_plain_folder_uses_runtime_requirements_and_adds_pytest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'app.py').write_text('def f(): return 1\n')
+            (root / 'requirements.txt').write_text('numpy\n')
+            (root / 'requirements-lint.txt').write_text('ruff\n')
+            config = PythonRepositoryProvider(mode='local').discover(Snapshot('o/r', 'a', root, 'h', 3), '.')['recommended_config']
+            self.assertFalse(config['install_project'])
+            self.assertEqual(config['requirements_files'], ['requirements.txt'])
+            self.assertEqual(config['packages'], ['pytest==8.3.5'])

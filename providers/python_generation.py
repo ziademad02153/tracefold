@@ -65,7 +65,7 @@ def generation_context(snapshot,config,environment):
             directories.add(directory)
     if (root/'tests').is_dir():
         directories.add('tests')
-    return {'targets':[{'id':m['id'],'label':m['module'],'description':', '.join(m['symbols'][:12]) if m['symbols'] else 'Configuration & Constants'} for m in modules.values()],
+    return {'targets':[{'id':m['id'],'label':m['module'],'description':', '.join(m['symbols'][:12])} for m in modules.values() if m['symbols']],
             'max_selection':10,'options':{'test_directories':sorted(directories),'default_test_directory':'tests' if (root/'tests').is_dir() else '.'},
             'environment_ready':bool(environment.get('manifest',{}).get('suite_execution_version',0)>=1),
             'limits':['Select up to ten modules per batch; full bounded module context is retained.',
@@ -287,9 +287,24 @@ def _shard(snapshot,config,environment,request,policy,file_path,trial,modules,tr
             fixed,_=_request_plan(follow,policy,monotonic())
             descriptions.update({case.name:case.description for case in fixed.scenarios})
             return fixed.test_code
-        code,record=self_check(file_path,code,trial,repair,modules,policy,tracer)
+        code,record=self_check(file_path,code,trial,repair,modules,policy,tracer,_spec_corrector(messages,plan,descriptions,policy))
+    from .python_quality import finalize
+    code=finalize(file_path,code,record)
+    # Validate this file on its own so one module's problem never discards the other modules' tests.
+    validate_proposal(snapshot,config,{'files':[{'path':file_path,'content':code}],'metadata':{'context':context,'test_directory':directory}},'check')
     scenarios=[{'name':name,'description':descriptions.get(name,'Verifies '+name.removeprefix('test_').replace('_',' ')+'.')} for name in _names(code)]
     return {'path':file_path,'content':code},scenarios,context,directory,attempts,record,plan.title
+
+
+def _spec_corrector(messages,plan,descriptions,policy):
+    def correct(current,items):
+        from .python_quality import SPEC_INSTRUCTION
+        follow=messages+[{'role':'assistant','content':json.dumps({'title':plan.title,'scenarios':[{'name':n,'description':descriptions.get(n,'')} for n in _names(current)],'test_code':current})},
+                         {'role':'user','content':SPEC_INSTRUCTION+'\n'+json.dumps([{'test':i['test'],'documented_rule':i['requirement'],'reviewer_note':i['explanation']} for i in items])}]
+        fixed,_=_request_plan(follow,policy,monotonic())
+        descriptions.update({case.name:case.description for case in fixed.scenarios})
+        return fixed.test_code
+    return correct
 
 
 def _names(code):
@@ -371,6 +386,8 @@ def review(snapshot,config,environment,suite,rejected,corrections,policy,trial=N
             def no_repair(current,broken):
                 raise ProviderError('A corrected test crashes in its own code: '+'; '.join(sorted(broken))[:300]+'. Adjust the correction or reject the test.')
             code,record=self_check(path,code,trial,no_repair,modules,policy,tracer)
+            from .python_quality import finalize
+            code=finalize(path,code,record)
             checks[path]=record
         elif path in checks:
             checks[path]={**checks[path],'preview':{name:value for name,value in checks[path].get('preview',{}).items() if name in _names(code)}}
@@ -382,3 +399,82 @@ def review(snapshot,config,environment,suite,rejected,corrections,policy,trial=N
               'self_check':[checks[f['path']] for f in files if f['path'] in checks],
               'review':{'rejected':sorted(rejected),'corrected':sorted(corrections),'kept':len(names)}}
     return {'files':files,'metadata':metadata}
+
+
+STRENGTHEN_INSTRUCTION = (
+    'The existing tests for this module run but miss real behaviour. Below are (a) small code changes that NO existing test '
+    'detects and (b) product lines that no test executes. Write NEW tests only, in a new file, that would fail if any listed '
+    'change were made and that exercise the listed lines, based on the documented and intended behaviour. Do not repeat '
+    'existing tests and do not copy their names. Same file and scenario rules as before. Return schema-valid JSON.')
+
+
+def strengthen(snapshot,config,environment,suite,strength,policy,key,trial=None,tracer=None):
+    """Add tests aimed at surviving mutants and unexecuted lines; earlier tests are kept unchanged."""
+    from .python_repository import relative
+    from execution_core.contracts import report
+    from .python_quality import self_check
+    root=snapshot.path/config['component_root']
+    _,modules=catalog(snapshot,config)
+    by_path={m['id']:m for m in modules.values()}
+    gaps={}
+    for item in strength.get('survivors',[]):
+        gaps.setdefault(item['path'],{'survivors':[],'missing':[]})['survivors'].append({'line':item['line'],'code':item['code'],'undetected_change':item['change']})
+    for path,lines in strength.get('missing_lines',{}).items():
+        gaps.setdefault(path,{'survivors':[],'missing':[]})['missing']=lines[:120]
+    gaps={path:gap for path,gap in gaps.items() if path in by_path}
+    if not gaps:
+        raise ProviderError('There are no surviving changes or unexecuted lines to target. The suite already checks everything that was measured.')
+    directory=relative(suite['metadata'].get('test_directory','.'))
+    existing_names={n for f in suite['files'] for n in _names(f['content'])}
+    files=list(suite['files']);scenarios=list(suite['metadata'].get('scenarios',[]));checks=list(suite['metadata'].get('self_check',[]))
+    skipped=[]
+    for index,(path,gap) in enumerate(gaps.items()):
+        report('strengthen',f'Writing tests for {len(gap["survivors"])} undetected change(s) and {len(gap["missing"])} untested line(s) in {path}…',index,len(gaps))
+        module=by_path[path]
+        lines=module['source'].splitlines()
+        missing_code=[{'line':n,'code':lines[n-1].strip()[:160]} for n in gap['missing'] if 0<n<=len(lines)]
+        stem=path.replace('/','_').removesuffix('.py')
+        file_path=(directory+'/' if directory!='.' else '')+f'test_tracefold_{stem}_extra_{key[:6]}.py'
+        related=[f for f in suite['files'] if module['module'] in f['content']][:3]
+        messages=[{'role':'system','content':SYSTEM_PROMPT},
+                  {'role':'user','content':json.dumps({'module':{'path':path,'import_as':module['module'],'source':module['source']},
+                      'existing_tests':[{'path':f['path'],'source':f['content'][:40000]} for f in related],
+                      'names_already_used':sorted(existing_names)[:300],
+                      'undetected_changes':gap['survivors'][:40],'unexecuted_lines':missing_code[:120],
+                      'installed_packages':environment['manifest'].get('packages',[])[:80]})},
+                  {'role':'user','content':STRENGTHEN_INSTRUCTION}]
+        try:
+            plan,_=_request_plan(messages,policy,monotonic())
+            code=plan.test_code
+            clashes=set(_names(code))&existing_names
+            if clashes:
+                from .python_quality import remove_tests
+                code=remove_tests(code,clashes)
+            descriptions={case.name:case.description for case in plan.scenarios}
+            record=None
+            if trial is not None:
+                def repair(current,broken):
+                    from .python_quality import REPAIR_INSTRUCTION
+                    follow=messages+[{'role':'assistant','content':json.dumps({'title':plan.title,'scenarios':[{'name':n,'description':descriptions.get(n,'')} for n in _names(current)],'test_code':current})},
+                                     {'role':'user','content':REPAIR_INSTRUCTION+'\nBroken tests:\n'+json.dumps([{'test':n,'error':d[-2500:]} for n,d in broken.items()])}]
+                    fixed,_=_request_plan(follow,policy,monotonic())
+                    descriptions.update({case.name:case.description for case in fixed.scenarios})
+                    return fixed.test_code
+                code,record=self_check(file_path,code,trial,repair,modules,policy,tracer,_spec_corrector(messages,plan,descriptions,policy))
+            from .python_quality import finalize
+            code=finalize(file_path,code,record)
+        except ProviderError as failure:
+            skipped.append({'module':path,'reason':str(failure)[:600]})
+            continue
+        files.append({'path':file_path,'content':code})
+        scenarios+=[{'name':n,'description':descriptions.get(n,'Verifies '+n.removeprefix('test_').replace('_',' ')+'.')} for n in _names(code)]
+        existing_names|=set(_names(code))
+        if record:
+            checks.append(record)
+    if len(files)==len(suite['files']):
+        raise ProviderError('No additional tests could be produced. '+'; '.join(f"{s['module']}: {s['reason'][:160]}" for s in skipped))
+    metadata={**suite['metadata'],'title':'Strengthened: '+str(suite['metadata'].get('title','tests'))[:150],'scenarios':scenarios,
+              'self_check':checks,'skipped_modules':skipped,'strengthened_from':{'suite_id':suite['id'],'score':strength.get('score'),
+              'previously_approved':[f['path'] for f in suite['files']]},'model':model_settings.model('test_model')}
+    metadata.pop('review',None)
+    return validate_proposal(snapshot,config,{'files':files,'metadata':metadata},key)

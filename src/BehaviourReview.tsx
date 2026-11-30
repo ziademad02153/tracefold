@@ -3,7 +3,7 @@ import type {RepositorySuite} from './executionTypes'
 import {VerdictNote,type FailureVerdict} from './Verdict'
 
 type Preview={status:string;summary:string;verdict?:FailureVerdict['verdict'];confidence?:FailureVerdict['confidence'];explanation?:string}
-type SelfCheck={path:string;rounds:number;repaired:string[];dropped:{test:string;reason:string}[];preview:Record<string,Preview>}
+type SelfCheck={path:string;rounds:number;repaired:string[];dropped:{test:string;reason:string}[];preview:Record<string,Preview>;corrected_to_spec?:{test:string;rule:string;reason:string}[]}
 type Decision={kind:'keep'|'reject'|'correct';text:string}
 
 export function testNames(code:string){return [...code.matchAll(/^(?:async\s+)?def\s+(test_\w+)\s*\(/gm)].map(m=>m[1])}
@@ -38,6 +38,8 @@ export function BehaviourReview({suite,locked,onApply}:{suite:RepositorySuite;lo
       </>}
     </div>
     {(repaired>0||dropped.length>0)&&<p className="field-help">Before showing this draft, Tracefold ran it against your code{repaired?` and repaired ${repaired} test(s) that crashed in their own code`:''}{dropped.length?`; ${dropped.length} test(s) could not be repaired and were removed`:''}.</p>}
+    {(()=>{const aligned=Object.values(checks).flatMap(c=>c.corrected_to_spec||[]);return aligned.length>0&&<details open><summary>{aligned.length} test(s) were adjusted to follow a documented rule. Check that these rules are right.</summary><ul>{aligned.map(a=><li key={a.test}><code>{a.test}</code> · rule: “{a.rule}”</li>)}</ul></details>})()}
+    {(()=>{const prior=(suite.metadata.strengthened_from as {previously_approved?:string[];score?:number}|undefined);return prior?<p className="notice">This draft adds tests for gaps found by the strength check ({prior.score}% of planted bugs caught). Tests in {prior.previously_approved?.length} previously approved file(s) are unchanged; focus your review on the new ones.</p>:null})()}
     {dropped.length>0&&<details><summary>Removed tests ({dropped.length})</summary><ul>{dropped.map(d=><li key={d.test}><code>{d.test}</code> · {d.reason}</li>)}</ul></details>}
     <p>For each statement, decide whether it describes how your project <em>should</em> behave. A passing test is not automatically right: it may confirm a bug that already exists.</p>
     {failing.length>0&&<div className="action-group" role="group" aria-label="Filter behaviours"><button className={'button '+(filter==='all'?'':'secondary')} onClick={()=>setFilter('all')}>All ({rows.length})</button><button className={'button '+(filter==='failing'?'':'secondary')} onClick={()=>setFilter('failing')}>Not met by current code ({failing.length})</button></div>}

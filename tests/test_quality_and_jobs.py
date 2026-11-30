@@ -156,3 +156,66 @@ class StepTraceTests(unittest.TestCase):
             text = as_text(trace(str(path), 'test_heater_trace', 'test_band'))
         self.assertIn('`h.update(98)  # turns the heater on` returned False', text)
         self.assertIn('outcome: AssertionError', text)
+
+
+class MutationTests(unittest.TestCase):
+    def test_mutants_target_executed_lines_and_apply_cleanly(self):
+        from providers.python_mutation import apply, mutants
+        source = ('def band(temp, target):\n'
+                  '    if temp < target - 2:\n'
+                  '        return True\n'
+                  '    return temp >= target + 2 and not False\n'
+                  'def unused(x):\n'
+                  '    return x * 3\n')
+        found = mutants(source, executed_lines={2, 3, 4})
+        changes = {(m['line'], m['what']) for m in found}
+        self.assertIn((2, '`<` changed to `<=`'), changes)
+        self.assertIn((2, '`-` changed to `+`'), changes)
+        self.assertIn((3, '`True` changed to `False`'), changes)
+        self.assertNotIn(6, {m['line'] for m in found})  # never executed, reported as missing instead
+        for mutant in found:
+            compile(apply(source, mutant), 'm', 'exec')
+        lowered = apply(source, next(m for m in found if m['what'] == '`<` changed to `<=`'))
+        self.assertIn('if temp <= target - 2:', lowered)
+
+
+class SpecCorrectionTests(unittest.TestCase):
+    path = 'tests/test_tracefold_calc_ab12.py'
+    code = 'from app.calc import add\n\ndef test_add_small():\n    assert add(1, 2) == 3\n\ndef test_add_rule():\n    assert add(2, 2) == 5\n'
+
+    def run_check(self, corrected):
+        def trial(files):
+            text = files[0]['content']
+            rule = 'passed' if '== 4' in text else 'failed'
+            small = 'passed' if 'add(1, 2) == 3' in text else 'failed'
+            return {'results': {'test_add_small': {'status': small, 'detail': ''},
+                                'test_add_rule': {'status': rule, 'detail': f'E assert 4 == 5\n\n{self.path}:7: AssertionError'}},
+                    'collection_error': None}
+        verdict = {'items': [{'test': 'test_add_rule', 'path': self.path, 'verdict': 'wrong_expectation', 'confidence': 'high',
+                              'requirement': 'add returns the arithmetic sum.', 'explanation': '2 + 2 is 4.'}]}
+        with patch.object(python_quality, 'triage', return_value=verdict):
+            return self_check(self.path, self.code, trial, lambda c, b: c, {}, Policy(), correct=lambda c, items: corrected)
+
+    def test_documented_rule_correction_is_applied_and_disclosed(self):
+        code, record = self.run_check(self.code.replace('== 5', '== 4'))
+        self.assertIn('== 4', code)
+        self.assertEqual(record['corrected_to_spec'][0]['test'], 'test_add_rule')
+        self.assertEqual(record['preview']['test_add_rule']['status'], 'passed')
+
+    def test_correction_that_changes_other_tests_is_rejected(self):
+        code, record = self.run_check(self.code.replace('== 5', '== 4').replace('add(1, 2) == 3', 'add(1, 2) == 9'))
+        self.assertIn('== 5', code)
+        self.assertEqual(record['corrected_to_spec'], [])
+
+
+class FinalizeTests(unittest.TestCase):
+    def test_tests_that_check_nothing_are_dropped_not_fatal(self):
+        from providers.python_quality import finalize
+        code = 'def test_ok():\n    assert 1 + 1 == 2\n\ndef test_nothing():\n    x = 1\n'
+        record = {'dropped': [], 'preview': {'test_ok': {'status': 'passed'}, 'test_nothing': {'status': 'passed'}}}
+        result = finalize('tests/test_x.py', code, record)
+        self.assertNotIn('test_nothing', result)
+        self.assertEqual(record['dropped'][0]['test'], 'test_nothing')
+        self.assertNotIn('test_nothing', record['preview'])
+        with self.assertRaises(ProviderError):
+            finalize('tests/test_x.py', 'def test_nothing():\n    pass\n', None)

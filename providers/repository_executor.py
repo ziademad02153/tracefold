@@ -74,6 +74,17 @@ if __name__ == '__main__':
     root.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(source_dir, root)
     component=root/config['component_root']
+    build_files=control_dir/'generated.json'
+    if build_files.is_file():
+        # Files the package build creates (e.g. _version.py); only added when absent from the source copy.
+        for item in json.loads(build_files.read_text(encoding='utf-8')):
+            path=PurePosixPath(item['path'])
+            if path.is_absolute() or any(part in ('','.','..') or '\\' in part or ':' in part for part in path.parts):
+                continue
+            target=component.joinpath(*path.parts)
+            if not target.exists():
+                target.parent.mkdir(parents=True,exist_ok=True)
+                target.write_text(item['content'],encoding='utf-8')
     generated=mode.endswith('-generated')
     suite_file = control_dir/'suite.json'
     suite=json.loads(suite_file.read_text(encoding='utf-8')) if (generated and suite_file.is_file()) else None
@@ -87,6 +98,17 @@ if __name__ == '__main__':
                 raise ValueError('Generated overlay would overwrite a repository file.')
             target.parent.mkdir(parents=True,exist_ok=True)
             target.write_text(file['content'],encoding='utf-8')
+    mutation_file=control_dir/'mutation.json'
+    if generated and mutation_file.is_file():
+        # Strength measurement: replace one source file in this temporary copy only.
+        mutation=json.loads(mutation_file.read_text(encoding='utf-8'))
+        path=PurePosixPath(mutation['path'])
+        if path.is_absolute() or any(part in ('','.','..') or '\\' in part or ':' in part for part in path.parts):
+            raise ValueError('Invalid mutation path.')
+        target=component.joinpath(*path.parts)
+        if not target.is_file():
+            raise ValueError('Mutation target does not exist.')
+        target.write_text(mutation['content'],encoding='utf-8')
     os.chdir(component)
     sys.path.insert(0,str(component))
     for relative in reversed(config['pythonpath']):
@@ -109,7 +131,10 @@ if __name__ == '__main__':
         sys.exit(0)
     evidence=Evidence()
     args=['-p','no:cacheprovider']
-    for plugin in config['plugins']:
+    installed_plugins=control_dir/'plugins.json'
+    # Plugins the project declared and installed (recorded at preparation); autoload stays off for anything else.
+    declared=json.loads(installed_plugins.read_text(encoding='utf-8')) if installed_plugins.is_file() else []
+    for plugin in dict.fromkeys(list(config['plugins'])+declared):
         args += ['-p',plugin]
     args += ['-q',*[file['path'] for file in suite['files']]] if generated else config['pytest_args']
     cov_json = control_dir / f'{mode}-cov.json'
@@ -133,7 +158,8 @@ if __name__ == '__main__':
                     rel = str(Path(fpath).relative_to(component)).replace('\\', '/')
                 except Exception:
                     rel = Path(fpath).name
-                files_cov[rel] = finfo.get('summary', {})
+                files_cov[rel] = {**finfo.get('summary', {}), 'lines_executed': finfo.get('executed_lines', [])[:20000],
+                                  'lines_missing': finfo.get('missing_lines', [])[:20000]}
             prod_covered = 0
             prod_statements = 0
             for rel, finfo in files_cov.items():

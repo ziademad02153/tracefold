@@ -160,6 +160,66 @@ class ExecutionService:
             connection.execute(update(self.suites).where(self.suites.c.id==key,self.suites.c.token==row.token).values(payload=payload,token=uuid4().hex))
         return self.get_suite(key)
 
+    def _suite_for_profile(self, profile, suite_id):
+        suite=self.get_suite(suite_id)
+        if suite['repo']!=profile['repo'] or suite['provider_id']!=profile['provider_id']:
+            raise ProviderError('This suite belongs to a different project or provider.')
+        return suite
+
+    def measure_strength(self, profile_id, suite_id):
+        """Mutation score for a suite on this profile's source. Stored beside the suite; its approved identity is unchanged."""
+        profile=self.get(profile_id)
+        provider=self._provider_for(profile)
+        if 'measure-strength' not in provider.capabilities:
+            raise ProviderError('This provider cannot measure test strength.')
+        if not profile.get('environment'):
+            raise ProviderError('Prepare the environment first.')
+        suite=self._suite_for_profile(profile,suite_id)
+        profile,token=self._claim(profile_id,profile['profile_hash'],'running')
+        beat=self._heartbeat(profile_id)
+        try:
+            source=self.snapshots(profile['repo'],profile['source']['revision'])
+            result=checked_payload(provider.measure_strength(source,profile['config'],profile['environment'],suite,self._policy_for(profile)),self.policy.output_bytes)
+        finally:
+            PROGRESS.reset(beat)
+            with self.engine.begin() as connection:
+                connection.execute(update(self.profiles).where(self.profiles.c.id==profile_id,self.profiles.c.token==token).values(state='ready'))
+        result.update({'measured_at':now(),'profile_id':profile_id,'source':profile['source'],'suite_hash':suite['suite_hash']})
+        with self.engine.begin() as connection:
+            row=connection.execute(select(self.suites).where(self.suites.c.id==suite_id)).one()
+            history=(row.payload.get('strength_history') or [])[-9:]+[result]
+            connection.execute(update(self.suites).where(self.suites.c.id==suite_id).values(payload={**row.payload,'strength':result,'strength_history':history}))
+        return result
+
+    def strengthen_suite(self, profile_id, suite_id):
+        """New draft = the existing tests unchanged plus tests aimed at measured gaps. It needs review like any draft."""
+        profile=self.get(profile_id)
+        provider=self._provider_for(profile)
+        if 'strengthen-suites' not in provider.capabilities:
+            raise ProviderError('This provider cannot strengthen suites.')
+        suite=self._suite_for_profile(profile,suite_id)
+        strength=suite.get('strength')
+        if not strength or strength.get('suite_hash')!=suite['suite_hash']:
+            raise ProviderError('Measure test strength for this exact suite first.')
+        profile,token=self._claim(profile_id,profile['profile_hash'],'generating')
+        new_id=uuid4().hex
+        beat=self._heartbeat(profile_id)
+        try:
+            source=self.snapshots(profile['repo'],profile['source']['revision'])
+            proposal=checked_payload(provider.strengthen_suite(source,profile['config'],profile['environment'],suite,strength,self._policy_for(profile),new_id),self.policy.output_bytes)
+            proposal=checked_payload(provider.validate_suite(source,profile['config'],proposal,new_id),self.policy.output_bytes)
+            payload={**proposal,'contract_version':1,'provider_id':profile['provider_id'],'provider_version':profile['provider_version'],
+                     'origin_profile_id':profile_id,'origin_source':profile['source'],'origin_environment_id':profile['environment']['id'],
+                     'request':{'strengthen':suite_id},'created_at':now(),'approved_at':None,'edited':False}
+            payload['suite_hash']=identity(self._suite_definition(payload))
+            with self.engine.begin() as connection:
+                connection.execute(self.suites.insert().values(id=new_id,repo=profile['repo'],payload=payload,state='draft',token=uuid4().hex))
+        finally:
+            PROGRESS.reset(beat)
+            with self.engine.begin() as connection:
+                connection.execute(update(self.profiles).where(self.profiles.c.id==profile_id,self.profiles.c.token==token).values(state='ready'))
+        return self.get_suite(new_id)
+
     def triage_run(self, profile_id, run_id):
         """Explain each failure in plain language: likely code defect, wrong expectation, or unclear."""
         profile=self.get(profile_id)

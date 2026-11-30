@@ -17,7 +17,10 @@ def short(value, limit=120):
         text = repr(value)
     except Exception:  # repr of project objects may itself fail
         text = '<unrepresentable ' + type(value).__name__ + '>'
-    return text if len(text) <= limit else text[:limit] + '…'
+    text = text if len(text) <= limit else text[:limit] + '…'
+    if any(ord(c) > 127 for c in text):  # make look-alike characters distinguishable
+        text += ' [code points: ' + text.encode('ascii', 'backslashreplace').decode()[:limit] + ']'
+    return text
 
 
 def state_of(frame_locals):

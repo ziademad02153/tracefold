@@ -59,7 +59,7 @@ class PythonRepositoryProvider:
     id='python-pytest'
     version='1'
     capabilities=('repository-snapshot','prepare-environment','collect-existing','run-existing','native-evidence','generate-suites','run-approved-suites',
-                  'review-suites','triage-failures')
+                  'review-suites','triage-failures','measure-strength','strengthen-suites')
 
     def __init__(self,environments_dir=None,mode=None):
         self.environments_dir=Path(environments_dir) if environments_dir else local_environment.default_root()
@@ -77,6 +77,13 @@ class PythonRepositoryProvider:
 
     def _local_phase(self,venv,tmp_dir,snapshot,label,policy):
         executor_script=str(Path(__file__).with_name('repository_executor.py').resolve())
+        marker=Path(venv)/'tracefold-environment.json'
+        generated=json.loads(marker.read_text(encoding='utf-8')).get('build_generated_files',[]) if marker.is_file() else []
+        if generated and not (tmp_dir/'generated.json').is_file():
+            (tmp_dir/'generated.json').write_text(json.dumps(generated),encoding='utf-8')
+        plugins=json.loads(marker.read_text(encoding='utf-8')).get('pytest_plugins',[]) if marker.is_file() else []
+        if plugins and not (tmp_dir/'plugins.json').is_file():
+            (tmp_dir/'plugins.json').write_text(json.dumps(plugins),encoding='utf-8')
         path=tmp_dir/f'{label}.json'
         env=local_environment.test_environment(venv,{'TRACEFOLD_CONTROL':str(tmp_dir),'TRACEFOLD_SOURCE':str(snapshot.path.resolve()),
                                                      'TRACEFOLD_TMP':str(tmp_dir/'exec')})
@@ -146,6 +153,10 @@ class PythonRepositoryProvider:
             (tmp_dir/'suite.json').write_text(json.dumps({'files':files}),encoding='utf-8')
             (tmp_dir/'trace.json').write_text(json.dumps({'tests':[{'path':f['path'],'test':f['test']} for f in failing]}),encoding='utf-8')
             output=tmp_dir/'trace-result.json'
+            marker=Path(venv)/'tracefold-environment.json'
+            generated=json.loads(marker.read_text(encoding='utf-8')).get('build_generated_files',[]) if marker.is_file() else []
+            if generated:
+                (tmp_dir/'generated.json').write_text(json.dumps(generated),encoding='utf-8')
             env=local_environment.test_environment(venv,{'TRACEFOLD_CONTROL':str(tmp_dir),'TRACEFOLD_SOURCE':str(snapshot.path.resolve()),'TRACEFOLD_TMP':str(tmp_dir/'exec')})
             try:
                 subprocess.run([str(local_environment.venv_python(venv)),str(Path(__file__).with_name('repository_executor.py').resolve()),'trace-generated',str(output)],
@@ -154,7 +165,55 @@ class PythonRepositoryProvider:
                 return {}
             return json.loads(output.read_text(encoding='utf-8')) if output.is_file() else {}
 
-    def _trial(self,snapshot,config,environment,files,key,policy):
+    def measure_strength(self,snapshot,config,environment,suite,policy):
+        """Plant one small bug at a time in executed product lines and count how many the tests catch."""
+        from dataclasses import replace
+        from execution_core.contracts import report
+        from .python_mutation import apply,mutants,plain
+        if environment.get('target')!='local-python':
+            raise ProviderError('Test strength is measured in the isolated host environment mode in this version.')
+        report('strength','Running the tests on your unchanged code…')
+        base=self._trial(snapshot,config,environment,suite['files'],suite['id'],policy)
+        passing={name for name,result in base['results'].items() if result['status']=='passed'}
+        if not passing:
+            raise ProviderError('No test passes on the current code, so there is nothing to measure. Review the failures first.')
+        files_cov=(base.get('coverage') or {}).get('files',{})
+        root=snapshot.path/config['component_root']
+        targets=[item['path'] for item in suite['metadata'].get('context',{}).get('selected',[]) if (root/item['path']).is_file()]
+        if not targets:
+            targets=[path for path in files_cov if not Path(path).name.startswith('test_') and (root/path).is_file()]
+        plan=[]
+        per_module=max(8,60//max(1,len(targets)))
+        for path in targets:
+            source=(root/path).read_text(encoding='utf-8')
+            executed=set(files_cov.get(path,{}).get('lines_executed',[]))
+            plan+=[(path,source,m) for m in mutants(source,executed,per_module)]
+        plan=plan[:60]
+        if not plan:
+            raise ProviderError('No executed product code was found to mutate. Check that the tests import the project modules.')
+        quick=replace(policy,run_seconds=min(30,policy.run_seconds))
+        survivors,caught=[],0
+        for index,(path,source,mutant) in enumerate(plan):
+            report('strength',f'Planted bug {index+1} of {len(plan)}: {Path(path).name} line {mutant["line"]}…',index,len(plan))
+            outcome=self._trial(snapshot,config,environment,suite['files'],suite['id'],quick,
+                                mutation={'path':path,'content':apply(source,mutant)})
+            detected=bool(outcome['collection_error']) or any(outcome['results'].get(name,{}).get('status')!='passed' for name in passing)
+            if detected:
+                caught+=1
+            else:
+                survivors.append({'path':path,'line':mutant['line'],'code':mutant['code'],'change':mutant['what'],'explanation':plain(mutant,path)})
+        missing={path:files_cov.get(path,{}).get('lines_missing',[])[:200] for path in targets if files_cov.get(path,{}).get('lines_missing')}
+        totals=base.get('coverage') or {}
+        return {'caught':caught,'total':len(plan),'score':round(100*caught/len(plan)),'survivors':survivors,'missing_lines':missing,
+                'line_coverage':totals.get('percent_covered_display'),'modules':targets,'tests_used':sorted(passing)}
+
+    def strengthen_suite(self,snapshot,config,environment,suite,strength,policy,key):
+        from .python_generation import strengthen
+        return strengthen(snapshot,config,environment,suite,strength,policy,key,
+                          trial=lambda files:self._trial(snapshot,config,environment,files,suite['id'],policy),
+                          tracer=lambda files,failing:self._trace(snapshot,config,environment,files,failing,policy))
+
+    def _trial(self,snapshot,config,environment,files,key,policy,mutation=None):
         """Run draft files against the source before review. Returns per-test results by name."""
         suite={'id':key,'files':files,'metadata':{'component_root':config['component_root']}}
         if environment.get('target')=='local-python':
@@ -163,6 +222,8 @@ class PythonRepositoryProvider:
                 tmp_dir=Path(temporary)
                 (tmp_dir/'config.json').write_text(json.dumps(config),encoding='utf-8')
                 (tmp_dir/'suite.json').write_text(json.dumps({'files':files}),encoding='utf-8')
+                if mutation:
+                    (tmp_dir/'mutation.json').write_text(json.dumps(mutation),encoding='utf-8')
                 collected=self._local_phase(venv,tmp_dir,snapshot,'collect-generated',policy)
                 result=self._local_phase(venv,tmp_dir,snapshot,'run-generated',policy) if collected['exit_code']==0 and collected.get('collected') else collected
         else:
@@ -170,7 +231,8 @@ class PythonRepositoryProvider:
         tests=[t for t in result.get('tests',[]) if t.get('origin','generated')=='generated']
         problems=[e.get('detail','') for e in result.get('collection_errors',[]) if e.get('detail')]
         return {'results':{t['id'].rpartition('::')[2]:{'status':t['status'],'detail':t.get('detail','')} for t in tests},
-                'collection_error':'\n'.join(problems)[-6000:] if problems and not tests else None}
+                'collection_error':'\n'.join(problems)[-6000:] if problems and not tests else None,
+                'coverage':result.get('coverage')}
 
     def validate_suite(self,snapshot,config,proposal,key):
         from .python_generation import validate_proposal
@@ -307,7 +369,9 @@ class PythonRepositoryProvider:
                 pass
         host_py = f"{sys.version_info.major}.{sys.version_info.minor}"
         docker=self._use_docker()
-        return {'component_root':component,'runtime_profiles':sorted(list({'3.11', host_py})),
+        installable=any((root/name).is_file() for name in ['pyproject.toml','setup.py','setup.cfg'])
+        recommended=self._recommend(root,manifest,installable,requirement_files,'3.11' if docker else host_py)
+        return {'component_root':component,'runtime_profiles':sorted(list({'3.11', host_py})),'recommended_config':recommended,
                 'recommended_runtime':'3.11' if docker else host_py,'execution_mode':'docker' if docker else 'local-venv',
                 'project_name':manifest.get('project',{}).get('name'),
                 'requires_python':manifest.get('project',{}).get('requires-python'),
@@ -322,6 +386,34 @@ class PythonRepositoryProvider:
                 'limits':['Docker sandbox (Linux, Python 3.11) when Docker is available; otherwise an isolated per-project virtualenv on an installed host Python',
                           'Declared requirements and pyproject dependencies are installed into that environment only',
                           'Host virtualenv mode isolates dependencies; it is not a security sandbox']}
+
+    @staticmethod
+    def _recommend(root,manifest,installable,requirement_files,runtime):
+        """A setup that works for typical projects without asking a non-developer anything."""
+        def has_pytest(lines):
+            return any(re.match(r'^\s*pytest(?:[\s\[<>=!~;]|$)',str(line),re.I) for line in lines)
+        noise=('doc','lint','mypy','typing','format','style','pre-commit','release','publish','bench')
+        useful=[name for name in requirement_files if '/' not in name or name.split('/')[0] in ('requirements','reqs')]
+        useful=[name for name in useful if not any(word in name.lower() for word in noise)]
+        extras_available=manifest.get('project',{}).get('optional-dependencies',{}) or {}
+        test_extras=[name for name in extras_available if name.lower() in ('test','tests','testing','dev')][:1]
+        config={'component_root':'.','runtime':runtime,'pythonpath':['src'] if (root/'src').is_dir() else ['.'],'extras':[]}
+        if installable and (root/'pyproject.toml').is_file() and manifest.get('project'):
+            # Installing brings the dependencies; the source folder still goes first on the import path so tests,
+            # coverage and planted-bug measurements use the snapshot's code, not the installed copy.
+            config.update({'install_project':True,'extras':test_extras,'requirements_files':[n for n in useful if 'test' in n.lower()][:2],
+                           'pythonpath':['src'] if (root/'src').is_dir() else []})
+            declared=[item for extra in test_extras for item in extras_available.get(extra,[])]
+        else:
+            config.update({'install_project':False,'requirements_files':useful[:4]})
+            declared=[]
+            for name in config['requirements_files']:
+                try:
+                    declared+=(root/name).read_text(encoding='utf-8').splitlines()
+                except (OSError,UnicodeError):
+                    pass
+        config['packages']=[] if has_pytest(declared) else ['pytest==8.3.5']
+        return config
 
     def validate(self,snapshot,config):
         config={key:value for key,value in config.items() if key not in ('resolved_inputs','manifest_hashes')}

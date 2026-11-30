@@ -71,6 +71,8 @@ def test_environment(venv, extra=None):
 def _install_environment(venv):
     env = test_environment(venv)
     env.update({key: os.environ[key] for key in INSTALL_PASS_THROUGH if key in os.environ})
+    # Snapshots carry no .git directory; VCS-versioned builds (setuptools-scm, hatch-vcs) need a stand-in version.
+    env.setdefault('SETUPTOOLS_SCM_PRETEND_VERSION', '0.0.0')
     return env
 
 
@@ -78,9 +80,9 @@ def prepare(snapshot, config, policy, root):
     interpreter = find_interpreter(config['runtime'])
     requirements = sorted(set(config.get('resolved_inputs', [])) | {COVERAGE_PLUGIN})
     component = (snapshot.path / config['component_root']).resolve()
-    key = identity({'runtime': config['runtime'], 'interpreter': interpreter, 'requirements': requirements,
+    key = identity({'format': 2, 'runtime': config['runtime'], 'interpreter': interpreter, 'requirements': requirements,
                     'project': snapshot.content_hash if config.get('install_project') else None,
-                    'component': config['component_root'] if config.get('install_project') else None})[:24]
+                    'component': config['component_root'] if config.get('install_project') else None})[:16]
     root = Path(root)
     venv = root / key
     marker = venv / 'tracefold-environment.json'
@@ -88,7 +90,7 @@ def prepare(snapshot, config, policy, root):
         manifest = json.loads(marker.read_text(encoding='utf-8'))
         return _ready(snapshot, config, venv, manifest, 'Reused isolated environment ' + key + '.')
     root.mkdir(parents=True, exist_ok=True)
-    staging = root / ('.building-' + key + '-' + uuid4().hex[:8])
+    staging = root / ('.b' + uuid4().hex[:6])  # short: Windows paths inside site-packages get long
     log = []
     try:
         created = subprocess.run([interpreter, '-m', 'venv', str(staging)], capture_output=True, text=True, timeout=120)
@@ -97,10 +99,14 @@ def prepare(snapshot, config, policy, root):
             raise ProviderError('Could not create an isolated Python environment.\n' + '\n'.join(log)[-4000:])
         python = venv_python(staging)
         install = [str(python), '-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', *requirements]
-        if config.get('install_project'):
-            install.append(str(component))
-        done = subprocess.run(install, capture_output=True, text=True, env=_install_environment(staging),
-                              timeout=max(30, policy.prepare_seconds - 30))
+        with tempfile.TemporaryDirectory(prefix='tf-src-', ignore_cleanup_errors=True) as build_root:
+            if config.get('install_project'):
+                # Builds write metadata/build folders into the source tree; never let them touch the verified snapshot.
+                build_copy = Path(build_root) / 'src'
+                shutil.copytree(component, build_copy)
+                install.append(str(build_copy))
+            done = subprocess.run(install, capture_output=True, text=True, env=_install_environment(staging),
+                                  timeout=max(30, policy.prepare_seconds - 30))
         log.append(done.stdout[-20000:] + done.stderr[-20000:])
         if done.returncode:
             raise ProviderError('Dependency installation failed; the environment was not marked ready.\n' + done.stderr[-6000:])
@@ -109,9 +115,14 @@ def prepare(snapshot, config, policy, root):
         packages = json.loads(listed.stdout) if listed.returncode == 0 else []
         version = subprocess.run([str(python), '-c', 'import sys;print(sys.version.split()[0])'],
                                  capture_output=True, text=True, timeout=20).stdout.strip()
+        generated = build_generated_files(python, component, config) if config.get('install_project') else []
+        plugins = subprocess.run([str(python), '-c', 'import importlib.metadata as m,json;print(json.dumps(sorted({e.name for e in m.entry_points(group="pytest11")})))'],
+                                 capture_output=True, text=True, timeout=30)
+        pytest_plugins = [p for p in (json.loads(plugins.stdout) if plugins.returncode == 0 else []) if p not in ('pytest_cov', 'cov')]
         manifest = {'suite_execution_version': 1, 'executor_sha256': identity(Path(__file__).with_name('repository_executor.py').read_text(encoding='utf-8')),
                     'python_version': version, 'python': version, 'interpreter': interpreter,
-                    'packages': sorted(f"{p['name']}=={p['version']}" for p in packages), 'requested': requirements}
+                    'packages': sorted(f"{p['name']}=={p['version']}" for p in packages), 'requested': requirements,
+                    'build_generated_files': generated, 'pytest_plugins': pytest_plugins}
         (staging / 'tracefold-environment.json').write_text(json.dumps(manifest, indent=2), encoding='utf-8')
         try:
             staging.rename(venv)
@@ -123,6 +134,32 @@ def prepare(snapshot, config, policy, root):
         raise ProviderError('Environment preparation exceeded its time limit.') from failure
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+
+
+def build_generated_files(python, component, config):
+    """Python files the build created inside the project's packages (e.g. _version.py from setuptools-scm/hatch-vcs).
+
+    Tests import the snapshot's source first; without these files such imports fail even though the installed
+    copy works. They are re-created in each temporary source copy, never written to the snapshot."""
+    probe = subprocess.run([str(python), '-c', 'import sysconfig;print(sysconfig.get_paths()["purelib"])'],
+                           capture_output=True, text=True, timeout=20)
+    if probe.returncode:
+        return []
+    site = Path(probe.stdout.strip())
+    found = []
+    for base in [component / p for p in config.get('pythonpath') or ['.']]:
+        if not base.is_dir():
+            continue
+        for package in [d for d in base.iterdir() if d.is_dir() and (d / '__init__.py').is_file()]:
+            installed = site / package.name
+            if not installed.is_dir():
+                continue
+            for file in installed.rglob('*.py'):
+                relative = file.relative_to(installed)
+                if not (package / relative).exists() and file.stat().st_size <= 100000:
+                    found.append({'path': (package / relative).relative_to(component).as_posix(),
+                                  'content': file.read_text(encoding='utf-8', errors='replace')})
+    return found[:20]
 
 
 def _ready(snapshot, config, venv, manifest, log):

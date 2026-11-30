@@ -3,6 +3,8 @@ import type {EditorProps} from '../executionTypes'
 
 const DEFAULT_PYTEST='pytest==8.3.5'
 export function pythonDefaults(discovery:Record<string,unknown>):Record<string,unknown>{
+  const recommended=discovery.recommended_config as Record<string,unknown>|undefined
+  if(recommended)return {plugins:[],pytest_args:['-q'],...recommended}
   return {component_root:discovery.component_root||'.',runtime:'3.11',install_project:!!discovery.installable,requirements_files:[],packages:[DEFAULT_PYTEST],extras:[],plugins:[],pytest_args:['-q'],pythonpath:!discovery.installable&&discovery.layout==='src'?['src']:[]}
 }
 export function PythonEnvironmentForm({value,onChange,disabled,discovery}:EditorProps){

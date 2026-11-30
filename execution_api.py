@@ -140,6 +140,16 @@ def create_execution_router(service, connected, jobs=None):
         item=profile(key)
         return jobs.submit('triage',run_id,item['repo'],lambda:service.triage_run(key,run_id),'Explaining failures')
 
+    @router.post('/profiles/{key}/suites/{suite_id}/strength',status_code=202)
+    def measure_strength(key:str,suite_id:str):
+        item=profile(key)
+        return jobs.submit('strength',suite_id,item['repo'],lambda:service.measure_strength(key,suite_id),'Measuring test strength')
+
+    @router.post('/profiles/{key}/suites/{suite_id}/strengthen',status_code=202)
+    def strengthen_suite(key:str,suite_id:str):
+        item=profile(key)
+        return jobs.submit('strengthen',suite_id,item['repo'],lambda:service.strengthen_suite(key,suite_id),'Writing tests for the gaps')
+
     @router.get('/jobs')
     def list_jobs(repo:str,active:bool=True):
         connected(repo)
