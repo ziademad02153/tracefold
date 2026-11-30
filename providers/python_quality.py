@@ -11,7 +11,7 @@ import ast
 import json
 from pathlib import PurePosixPath
 import re
-from time import monotonic
+from time import monotonic, sleep
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -31,13 +31,16 @@ def model_call(schema, messages, seconds, num_predict=8192, role='test_model', t
                'options': {'temperature': 0, 'num_ctx': 32768, 'num_predict': num_predict}, 'keep_alive': '5m', 'messages': messages}
     request = Request(model_settings.base_url() + '/api/chat', data=json.dumps(payload).encode(), headers={'Content-Type': 'application/json'})
     last = None
-    for attempt in range(2):
+    for attempt in range(3):
         try:
             with build_opener(ProxyHandler({})).open(request, timeout=max(10, seconds)) as response:
                 raw = response.read(600001)
             break
         except (URLError, OSError, TimeoutError) as failure:  # the shared server occasionally resets connections
             last = failure
+            if attempt < 2:
+                report('model', f'The company model server did not answer; retrying in {(3, 12)[attempt]} s…')
+                sleep((3, 12)[attempt])
     else:
         raise ProviderError('The company model could not be reached. Saved work is unchanged; retry shortly.') from last
     if len(raw) > 600000:

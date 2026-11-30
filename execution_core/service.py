@@ -28,6 +28,14 @@ class ExecutionService:
                             Column('repo',String), Column('payload',JSON), Column('state',String),Column('token',String))
         metadata.create_all(engine)
 
+    def release_interrupted(self):
+        """At startup no operation can still be running in this process; unlock profiles a restart left claimed."""
+        with self.engine.begin() as connection:
+            for row in connection.execute(select(self.profiles).where(self.profiles.c.state.in_(("preparing", "running", "generating")))).all():
+                connection.execute(update(self.profiles).where(self.profiles.c.id == row.id).values(
+                    state="ready" if row.payload.get("environment") else "draft", token=uuid4().hex,
+                    payload={**row.payload, "error": "The previous operation was interrupted by a restart. Saved results are unchanged; start it again."}))
+
     def provider(self, key):
         if key not in self.providers:
             raise ProviderError("This provider is not installed. No execution was attempted.")

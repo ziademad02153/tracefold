@@ -226,3 +226,35 @@ class RepositoryGenerationTests(unittest.TestCase):
 
 
 if __name__=='__main__': unittest.main()
+
+
+class ReexportImportTests(unittest.TestCase):
+    def test_package_level_imports_of_reexported_api_are_accepted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);(root/'src/vals').mkdir(parents=True)
+            (root/'src/vals/__init__.py').write_text('from .email import email\n')
+            (root/'src/vals/email.py').write_text('def email(v): return "@" in v\n')
+            snapshot=Snapshot('o/r','a'*40,root,'h',2);config={'component_root':'.'}
+            directory,context=context_for(snapshot,config,{'selection':['src/vals/email.py'],'intent':'x','options':{}})
+            for code in ['from vals import email\ndef test_a(): assert email("a@b")\n',
+                         'import vals\ndef test_a(): assert vals.email("a@b")\n']:
+                validate_proposal(snapshot,config,{'files':[{'path':'test_tracefold_k.py','content':code}],'metadata':{'context':context,'test_directory':directory}},'k')
+            with self.assertRaises(ProviderError):
+                validate_proposal(snapshot,config,{'files':[{'path':'test_tracefold_k.py','content':'import os\ndef test_a(): assert os.sep\n'}],'metadata':{'context':context,'test_directory':directory}},'k')
+
+
+class RestartRecoveryTests(unittest.TestCase):
+    def test_profile_claimed_before_restart_is_released(self):
+        from sqlalchemy import create_engine, update
+        with tempfile.TemporaryDirectory() as temporary:
+            engine=create_engine('sqlite:///'+str(Path(temporary)/'s.db'))
+            source=Snapshot('o/r','a'*40,Path(temporary),'h',1)
+            service=ExecutionService(engine,{SuiteContractProvider.id:SuiteContractProvider()},lambda r,f:source)
+            profile=service.create('o/r','main',SuiteContractProvider.id,{'device_suite':'screen'})
+            with engine.begin() as c:
+                c.execute(update(service.profiles).values(state='running'))
+            ExecutionService(engine,{SuiteContractProvider.id:SuiteContractProvider()},lambda r,f:source).release_interrupted()
+            restored=service.get(profile['id'])
+            self.assertEqual(restored['state'],'draft')
+            self.assertIn('interrupted by a restart',restored['error'])
+            engine.dispose()

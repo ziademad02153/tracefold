@@ -42,6 +42,10 @@ Earlier acceptance recorded 51 passing automated checks and a successful fronten
 
 [Draft self-check and failure analysis](draft-quality-2026-11-30.md) records the end-to-end browser check and the measured effect of execution traces on failure verdicts (0/3 → 6/6, with 6/6 on injected real defects).
 
+## Open-source trials
+
+[humanize and validators](open-source-trials-2026-11-30.md): project tests reproduced, real defects reported, generated-test strength 67% versus 88% for the maintainers' tests, and the Tracefold defects found and fixed along the way.
+
 ## UI and usability review
 
 [Workspace actions and recovery](workspace-actions-2026-11-05.md) inventories current screens, completes configuration correction/cancellation, draft discard, downloads and error recovery, and distinguishes unavailable data from empty results. It also records the unchanged live profile check and the remaining absence of running-job cancellation.

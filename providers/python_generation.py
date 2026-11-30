@@ -191,13 +191,25 @@ def validate_proposal(snapshot,config,proposal,key):
             if not assertions and not raises:
                 raise ProviderError(f'Every generated test must assert behavior or check an expected exception ({function.name} in {file_path}).')
         
+        public={item['module']:set(item.get('public_symbols',[])) for item in selected}
+        def parents(module):
+            parts=module.split('.')
+            return {'.'.join(parts[:i]) for i in range(1,len(parts))}
         for node in tree.body:
             if isinstance(node,ast.ImportFrom) and node.level==0 and node.module in all_imported:
                 all_imported[node.module].update(alias.asname or alias.name for alias in node.names if alias.name!='*')
+            elif isinstance(node,ast.ImportFrom) and node.level==0 and node.module:
+                # Packages often re-export: `from validators import email` uses validators/email.py.
+                for module in all_imported:
+                    if node.module in parents(module):
+                        all_imported[module].update(alias.asname or alias.name for alias in node.names if alias.name in public[module] or alias.name==module.split('.')[-1])
             elif isinstance(node,ast.Import):
                 for alias in node.names:
                     if alias.name in all_imported:
                         all_imported[alias.name].add(alias.asname or alias.name.split('.')[0])
+                    for module in all_imported:
+                        if alias.name in parents(module) and alias.asname is None:
+                            all_imported[module].update(public[module])  # used as package.symbol(...)
         for f_node in functions:
             for node in ast.walk(f_node):
                 if isinstance(node,ast.Call):
@@ -234,6 +246,8 @@ SYSTEM_PROMPT = (
     'never copy, redefine or mock the code under test. No skip/xfail, no network, no subprocesses, no environment access, no '
     'dependency installation. Use only installed packages, pytest and the standard library. Every test name is unique. '
     'If you are unsure what the correct behaviour is, test what the documentation states and do not invent rules. '
+    'Match documented return conventions exactly: if failures are reported by returning an error object, raising, or a falsy '
+    'value, assert exactly that (e.g. `assert not result` or `isinstance(result, ErrorType)`), never `is False` unless documented. '
     'SCENARIOS: one per test, same names and order. Each description is a single plain-language sentence a non-programmer can '
     'verify, in the form "When <situation>, <component> should <expected outcome>." with concrete values, no code. '
     'title is one concise sentence. Return schema-valid JSON.')

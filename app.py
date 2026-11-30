@@ -364,6 +364,7 @@ execution_service = ExecutionService(engine, {'python-pytest': PythonRepositoryP
 from execution_core.jobs import JobManager
 
 job_manager = JobManager(engine, workers=int(os.getenv('TRACEFOLD_JOB_WORKERS', '2')))
+execution_service.release_interrupted()  # jobs run in this process, so anything still claimed is from before a restart
 app.include_router(create_execution_router(execution_service, connected, job_manager))
 from project_management import create_project_management_router
 

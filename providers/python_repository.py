@@ -397,6 +397,10 @@ class PythonRepositoryProvider:
         useful=[name for name in useful if not any(word in name.lower() for word in noise)]
         extras_available=manifest.get('project',{}).get('optional-dependencies',{}) or {}
         test_extras=[name for name in extras_available if name.lower() in ('test','tests','testing','dev')][:1]
+        if not test_extras:
+            # Without a test extra, a project's own tests usually expect its small optional features installed.
+            test_extras=[name for name,deps in extras_available.items() if len(deps)<=5
+                         and not any(word in name.lower() for word in noise+('all','full','gpu','cuda'))][:6]
         config={'component_root':'.','runtime':runtime,'pythonpath':['src'] if (root/'src').is_dir() else ['.'],'extras':[]}
         if installable and (root/'pyproject.toml').is_file() and manifest.get('project'):
             # Installing brings the dependencies; the source folder still goes first on the import path so tests,
@@ -560,9 +564,9 @@ class PythonRepositoryProvider:
                 inventory = result.get('collected', [])
                 if result['exit_code'] == 0 and inventory:
                     result = self._local_phase(venv, tmp_dir, snapshot, 'run', policy)
-                    result['collection_inventory'] = inventory
                     result['inventory_matches'] = inventory == result.get('collected')
                     if not result['inventory_matches']:
+                        result['collection_inventory'] = inventory  # kept only when it differs, as evidence of the mismatch
                         result['collection_errors'] = result.get('collection_errors', []) + [{'detail': 'Collection and execution inventories differ.'}]
                 else:
                     result['inventory_matches'] = False

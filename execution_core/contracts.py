@@ -47,7 +47,7 @@ class Snapshot:
 class Policy:
     prepare_seconds: int = 360
     run_seconds: int = 120
-    output_bytes: int = 1_000_000
+    output_bytes: int = 4_000_000  # sized so the 5,000-case maximum fits with its evidence artifact
     max_cases: int = 5000
     generation_seconds: int = 330
 

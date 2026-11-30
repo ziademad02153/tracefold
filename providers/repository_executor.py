@@ -57,6 +57,8 @@ class Evidence:
                 elif when == 'call':
                     status = 'failed' if outcome == 'failed' else 'passed'
                     detail = phase['detail'] or 'Assertions passed.'
+            if status=='passed':  # keep evidence compact for large suites; failures keep full phase detail
+                phases=[{'when':p['when'],'outcome':p['outcome'],'seconds':round(p['seconds'],4)} for p in phases]
             tests.append({'id':nodeid,'status':status,'detail':detail,'seconds':round(sum(p['seconds'] for p in phases),4),'native_phases':phases})
         return {'exit_code':int(code),'collected':self.collected,'tests':tests,'collection_errors':self.errors,
                 'collection_skips':self.skips,'effective_config':self.config}
@@ -154,12 +156,19 @@ if __name__ == '__main__':
             totals = cov_data.get('totals', {})
             files_cov = {}
             for fpath, finfo in cov_data.get('files', {}).items():
-                try:
-                    rel = str(Path(fpath).relative_to(component)).replace('\\', '/')
-                except Exception:
-                    rel = Path(fpath).name
-                files_cov[rel] = {**finfo.get('summary', {}), 'lines_executed': finfo.get('executed_lines', [])[:20000],
-                                  'lines_missing': finfo.get('missing_lines', [])[:20000]}
+                # coverage.py reports paths relative to the working directory (the component) when it can.
+                candidate = Path(fpath)
+                if not candidate.is_absolute():
+                    rel = candidate.as_posix()
+                else:
+                    try:
+                        rel = candidate.resolve().relative_to(component.resolve()).as_posix()
+                    except ValueError:
+                        rel = candidate.name
+                files_cov[rel] = finfo.get('summary', {})
+                if generated:  # line lists feed the strength check; large baselines would exceed the evidence limit
+                    files_cov[rel] = {**files_cov[rel], 'lines_executed': finfo.get('executed_lines', [])[:20000],
+                                      'lines_missing': finfo.get('missing_lines', [])[:20000]}
             prod_covered = 0
             prod_statements = 0
             for rel, finfo in files_cov.items():
