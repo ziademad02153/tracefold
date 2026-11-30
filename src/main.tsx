@@ -1,3 +1,4 @@
+import {Welcome,startDemo} from './Welcome'
 import {ServerStatus} from './ServerStatus'
 import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -179,7 +180,7 @@ function App() {
     <a className="skip-link" href="#main-content" onClick={event => { event.preventDefault(); document.getElementById("main-content")?.focus() }}>Skip to content</a>
     <header><a className="brand" href="#projects"><span className="mark" aria-hidden="true"><svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M4 5h15l-5 5H9v4h5l-5 5H4z" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round"/><circle cx="18" cy="17" r="2" fill="currentColor"/></svg></span>Tracefold</a><nav aria-label="Main navigation"><a href="#projects" aria-current={page === "projects" ? "page" : undefined}>Projects</a><a href="#connect" aria-current={page === "connect" ? "page" : undefined}>Add project</a></nav><ServerStatus/></header>
     <main id="main-content" tabIndex={-1}>
-      <p className="eyebrow"><a href="#projects">Workspace</a> / {title}</p>
+      <p className="eyebrow"><a href="#projects">Projects</a> / {title}</p>
       <div className="row hero"><h1 tabIndex={-1} ref={heading}>{invalidRoute ? "Page not found" : title}</h1>{(page === '' || page === 'projects') && <a className="button" href="#connect">Add project →</a>}</div>
       {!invalidRoute && (page==='ai-review'||page==='history') && <ProjectNavigation repo={project} active="ai-review"/>}
       {invalidRoute && <p className="error">This page address is invalid. <a href="#projects">Return to repositories</a>.</p>}
@@ -189,7 +190,8 @@ function App() {
       {error&&['projects','report','history','ai-review'].includes(page)&&<button className="button secondary" disabled={loading||pending||reviewing} onClick={()=>setRefreshVersion(v=>v+1)}>Retry loading page</button>}
       {page==='projects'&&projectNotice&&<p className="notice" role="status">{projectNotice}</p>}
       {loading && <p role="status">Loading…</p>}
-      {!loading && !error && (page === '' || page === 'projects' ) && repos.length === 0 && <p>No projects yet. Click “Add project” to test your first one.</p>}
+      {!loading && !error && (page === '' || page === 'projects' ) && repos.length === 0 && <Welcome/>}
+      {!loading && !error && (page === '' || page === 'projects' ) && repos.length > 0 && !repos.some(r=>r.name==='local/demo-oven') && <p className="field-help">New here? <button className="link-button" onClick={()=>void startDemo()}>Try the demo project</button> to see a full test run in a few minutes.</p>}
       {page === 'connect' && !invalidRoute && <form className="surface" onSubmit={event => {
         event.preventDefault()
         void mutate(async () => {

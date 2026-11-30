@@ -45,7 +45,7 @@ def model_call(schema, messages, seconds, num_predict=8192, role='test_model', t
                                     'request; select fewer modules or a faster model, then retry.') from failure
             last = failure
             if attempt < 2:
-                report('model', f'The company model server did not answer; retrying in {(3, 12)[attempt]} s…')
+                report('model', f'The AI server did not answer; trying again in {(3, 12)[attempt]} seconds…')
                 sleep((3, 12)[attempt])
     else:
         raise ProviderError('The company model could not be reached. Saved work is unchanged; retry shortly.') from last
@@ -81,9 +81,10 @@ def crash_note(detail):
 
 def failure_summary(detail):
     lines = [line.strip() for line in (detail or '').splitlines() if line.strip()]
-    for line in reversed(lines):
-        if line.startswith('E '):
-            return line[2:].strip()[:300]
+    errors = [line[2:].strip() for line in lines if line.startswith('E ')]
+    main = next((e for e in errors if e[:1] not in '+-?'), errors[-1] if errors else None)
+    if main:
+        return main[:300]
     return (lines[-1] if lines else 'No diagnostic was recorded.')[:300]
 
 
@@ -199,7 +200,7 @@ def triage(source_context, files, failures, seconds, traces=None):
     items = []
     started = monotonic()
     for index, (path, group) in enumerate(by_path.items()):
-        report('triage', f'Analysing {len(group)} failing test(s) in {path.split("/")[-1]}…', index, len(by_path))
+        report('triage', f'Working out why {len(group)} test(s) fail…', index, len(by_path))
         content = next((f['content'] for f in files if f['path'] == path), '')
         payload = {'test_file': {'path': path, 'source': content[:60000]}, 'product_sources': source_context,
                    'failures': [{'test': f['test'], 'diagnostic': (f['detail'] or '')[-3000:],
@@ -302,7 +303,7 @@ def suite_check(files, records, trial):
     state leaked by another file; find the leaking tests and remove them, so the approved suite is reliable as a whole."""
     if len(files) < 2:
         return files, {}
-    report('suite-check', 'Running all draft files together to check they do not interfere…')
+    report('suite-check', 'Checking that the tests do not disturb each other…')
     expected = {(r['path'], n) for r in records for n, v in r.get('preview', {}).items() if v.get('status') == 'passed'}
     def victims_of(outcome_files, select=None):
         outcome = trial(outcome_files, select=select)
@@ -346,7 +347,7 @@ def self_check(path, code, trial, repair, catalog_modules, policy, tracer=None, 
     ever_broken = set()
     repair_failed = False
     for round_number in range(MAX_REPAIR_ROUNDS + 1):
-        report('self-check', f'Running the draft of {path.split("/")[-1]} against your code (check {round_number + 1})…')
+        report('self-check', 'Trying the new tests on your code…' if round_number == 0 else 'Trying the repaired tests on your code…')
         outcome = trial([{'path': path, 'content': code}])
         broken = {name: result['detail'] for name, result in outcome['results'].items()
                   if test_side_failure(result['status'], result['detail'], path)}
@@ -361,7 +362,7 @@ def self_check(path, code, trial, repair, catalog_modules, policy, tracer=None, 
         if round_number == MAX_REPAIR_ROUNDS or repair_failed:
             if '__file__' in broken and crash_note(broken['__file__']):
                 # The whole process dies, so run each test in its own process and keep those that do not crash.
-                report('repair', f'Isolating tests that crash the process in {path.split("/")[-1]}…')
+                report('repair', 'Some tests crash the program; separating them out…')
                 crashing = []
                 for name in test_names(code):
                     alone = trial([{'path': path, 'content': code}], select=[path + '::' + name])
@@ -384,7 +385,7 @@ def self_check(path, code, trial, repair, catalog_modules, policy, tracer=None, 
             outcome = trial([{'path': path, 'content': code}])
             break
         record['rounds'] = round_number + 1
-        report('repair', f'Repairing {len(broken)} broken test(s) in {path.split("/")[-1]}…')
+        report('repair', f'Fixing {len(broken)} test(s) that were written incorrectly…')
         try:
             repaired = repair(code, broken)
         except ProviderError:
@@ -402,7 +403,7 @@ def self_check(path, code, trial, repair, catalog_modules, policy, tracer=None, 
                   and v.get('requirement', '').strip().lower() not in ('', 'none found', 'none')]
     record['corrected_to_spec'] = []
     if correct and candidates:
-        report('correct', f'Aligning {len(candidates)} test(s) with the documented rules in {path.split("/")[-1]}…')
+        report('correct', f'Correcting {len(candidates)} test(s) to match the documented rules…')
         try:
             proposed = correct(code, candidates)
             if set(test_names(proposed)) == set(test_names(code)):

@@ -313,3 +313,20 @@ class CrashIsolationTests(unittest.TestCase):
         self.assertNotIn('def test_window', result)
         self.assertIn('def test_label', result)
         self.assertIn('crashes the test process', record['dropped'][0]['reason'])
+
+
+class CancelJobTests(unittest.TestCase):
+    def test_cancel_stops_at_next_progress_report(self):
+        from sqlalchemy import create_engine
+        with tempfile.TemporaryDirectory() as temporary:
+            engine = create_engine('sqlite:///' + str(Path(temporary) / 'j.db'))
+            jobs = JobManager(engine, synchronous=True)
+            def work():
+                job_id = jobs.list('local/x')[0]['id']
+                jobs.cancel(job_id)
+                report('generate', 'next module', 2, 5)
+                return {'should': 'not reach'}
+            job = jobs.submit('pipeline', 'p', 'local/x', work, 'Generating')
+            self.assertEqual(job['state'], 'cancelled')
+            self.assertIn('Stopped at your request', job['error'])
+            engine.dispose()

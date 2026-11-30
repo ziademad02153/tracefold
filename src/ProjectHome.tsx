@@ -69,6 +69,16 @@ export function ProjectHome({repo}:{repo:string}){
     void load();return()=>{active=false}
   },[repo,version])
 
+  // The demo launcher asks for an automatic start, so a first-time user sees the whole journey without extra clicks.
+  useEffect(()=>{
+    if(loading)return
+    let requested=null
+    try{requested=sessionStorage.getItem('tracefold:autostart')}catch{/* unavailable */}
+    if(requested!==repo)return
+    try{sessionStorage.removeItem('tracefold:autostart')}catch{/* unavailable */}
+    if(!profile&&!job&&!drafts.length)void handleAutoPipeline()
+  },[loading,repo])
+
   const encoded=encodeURIComponent(repo)
   const latestRun=profile?.runs.at(-1)
   const latestSummary=latestRun?.summary
@@ -79,7 +89,8 @@ export function ProjectHome({repo}:{repo:string}){
   async function handleAutoPipeline(){
     setActionError('');setActionMessage('')
     try{
-      let activeProf=profile
+      // A folder on this computer changes as people edit it: always test its current files.
+      let activeProf=repo.startsWith('local/')?undefined:profile
       if(!activeProf){
         setActionBusy('Step 1 of 3 · Reading the project and detecting its Python setup…')
         const targetRef = repo.startsWith('local/') ? 'local' : 'main'
@@ -151,7 +162,7 @@ export function ProjectHome({repo}:{repo:string}){
     <div className="project-identity">
       <span className="eyebrow">{repo.startsWith('local/')?'Folder on this computer':'GitHub repository'}</span>
       <h2>{repo.replace(/^local\//,'')}</h2>
-      <p>Python · pytest</p>
+      <p>Python project</p>
     </div>
     
     <ProjectNavigation repo={repo} active="overview"/>
@@ -249,7 +260,7 @@ export function ProjectHome({repo}:{repo:string}){
       const passed=latestRun.tests.filter(t=>t.status==='passed').length
       const name=(id:string)=>id.split('::').pop()||id
       const sentence=(id:string)=>descriptions[name(id)]||name(id).replace(/^test_?\d*_?/,'').replaceAll('_',' ')
-      const reason=(detail:string)=>{const lines=detail.split('\n').map(l=>l.trim()).filter(Boolean);const e=[...lines].reverse().find(l=>l.startsWith('E '));return (e?e.slice(2):lines.at(-1)||'').slice(0,160)}
+      const reason=(detail:string)=>{const lines=detail.split('\n').map(l=>l.trim()).filter(Boolean);const errors=lines.filter(l=>l.startsWith('E ')).map(l=>l.slice(2).trim());const main=errors.find(l=>!/^[+?-]/.test(l))||errors.at(-1);return (main||lines.at(-1)||'').slice(0,160)}
       return <section className="surface results-summary">
         <div className="section-heading">
           <div><p className="eyebrow">Latest results</p>

@@ -11,8 +11,9 @@ import {downloadText} from './download'
 function caseName(id:string){return (id.split('::').at(-1)||id).replace(/^test_/,'').replaceAll('_',' ')}
 function shortReason(detail:string){
   const lines=(detail||'').split('\n').map(l=>l.trim()).filter(Boolean)
-  const e=[...lines].reverse().find(l=>l.startsWith('E '))
-  return (e?e.slice(2):lines.at(-1)||'No details were recorded.').slice(0,220)
+  const errors=lines.filter(l=>l.startsWith('E ')).map(l=>l.slice(2).trim())
+  const main=errors.find(l=>!l.startsWith('+')&&!l.startsWith('-')&&!l.startsWith('?'))||errors.at(-1)
+  return (main||lines.at(-1)||'No details were recorded.').slice(0,220)
 }
 
 export function ExecutionResults({profile,runId}:{profile:ExecutionProfile;runId?:string}){
@@ -26,6 +27,84 @@ export function ExecutionResults({profile,runId}:{profile:ExecutionProfile;runId
   const [prUrl,setPrUrl]=useState('')
   const [showGhPrompt,setShowGhPrompt]=useState(false)
   const [triageJob,setTriageJob]=useState<Job>()
+  const [suiteFiles,setSuiteFiles]=useState<{files:{path:string;content:string}[];scenarios:Record<string,string>;verdicts:FailureVerdict[]}>()
+  const [copied,setCopied]=useState('')
+  const [manualCopy,setManualCopy]=useState('')
+  const [recheck,setRecheck]=useState('')
+  const [recheckError,setRecheckError]=useState('')
+  useEffect(()=>{
+    if(!run?.suite_id){setSuiteFiles(undefined);return}
+    // Assessments made while the draft was checked against the same code are shown straight away.
+    api<{files:{path:string;content:string}[];metadata:{scenarios?:{name:string;description:string}[];self_check?:{path:string;preview:Record<string,{verdict?:FailureVerdict['verdict'];confidence?:FailureVerdict['confidence'];explanation?:string}>}[]}}>('executions/suites/'+run.suite_id)
+      .then(sx=>setSuiteFiles({files:sx.files,scenarios:Object.fromEntries((sx.metadata.scenarios||[]).map(x=>[x.name,x.description])),
+        verdicts:(sx.metadata.self_check||[]).flatMap(c=>Object.entries(c.preview||{}).filter(([,v])=>v.verdict).map(([test,v])=>({test,path:c.path,verdict:v.verdict!,confidence:v.confidence||'low',explanation:v.explanation||''})))}))
+      .catch(()=>setSuiteFiles(undefined))
+  },[run?.suite_id])
+  function testSource(id:string){
+    const [path,name]=[id.split('::')[0],id.split('::').pop()||'']
+    const file=suiteFiles?.files.find(f=>path.endsWith(f.path)||f.path.endsWith(path))
+    if(!file)return ''
+    const lines=file.content.split('\n');const start=lines.findIndex(l=>l.startsWith('def '+name+'(')||l.startsWith('async def '+name+'('))
+    if(start<0)return ''
+    let end=start+1;while(end<lines.length&&(lines[end].startsWith(' ')||lines[end].startsWith('\t')||!lines[end].trim()))end++
+    const imports=lines.filter(l=>/^(from|import) /.test(l)).join('\n')
+    return imports+'\n\n'+lines.slice(start,end).join('\n').trimEnd()
+  }
+  function fixRequest(test:{id:string;detail:string},verdict?:FailureVerdict){
+    const name=test.id.split('::').pop()||test.id
+    const expected=suiteFiles?.scenarios[name]||name.replace(/^test_?\d*_?/,'').replaceAll('_',' ')
+    const source=testSource(test.id)
+    return [`An automated test of my project "${profile.repo.replace(/^local\//,'')}" fails.`,'',
+      `Expected behaviour: ${expected}`,`What happened: ${shortReason(test.detail)}`,
+      verdict?`Independent assessment: ${verdict.verdict==='code_bug'?'likely a bug in the code':verdict.verdict==='wrong_expectation'?'likely a wrong test expectation':'unclear'} — ${verdict.explanation}`:'',
+      '',source?'The test:\n```python\n'+source+'\n```':'','',
+      'Full error output:\n```\n'+(test.detail||'').slice(-3000)+'\n```','',
+      'Please fix the product code so this behaviour works, without changing the test. If the expected behaviour itself is wrong for this project, explain why instead of changing code.'].filter((l,i,a)=>l!==''||a[i-1]!=='').join('\n')
+  }
+  function reportHtml(){
+    if(!run)return ''
+    const esc=(t:string)=>t.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c] as string))
+    const triage=localTriage[run.id]||run.triage
+    const label=(id:string)=>{const n=id.split('::').pop()||id;return suiteFiles?.scenarios[n]||n.replace(/^test_?\d*_?/,'').replaceAll('_',' ')}
+    const failing=run.tests.filter(t=>t.status==='failed'||t.status==='error')
+    const passing=run.tests.filter(t=>t.status==='passed')
+    const verdictText=(v?:FailureVerdict)=>!v?'':v.verdict==='code_bug'?'Likely a bug in the code':v.verdict==='wrong_expectation'?'Likely a wrong test expectation':'Needs judgement'
+    const rows=failing.map(t=>{const v=triage?.items.find(i=>t.id.endsWith('::'+i.test));return `<li class="bad"><b>${esc(label(t.id))}</b><div class="why">${esc(shortReason(t.detail))}</div>${v?`<div class="ai"><b>${verdictText(v)}.</b> ${esc(v.explanation)}</div>`:''}</li>`}).join('')
+    const ok=passing.map(t=>`<li>${esc(label(t.id))}</li>`).join('')
+    return `<!doctype html><html><head><meta charset="utf-8"><title>Tracefold report</title><style>
+body{font-family:Inter,Segoe UI,system-ui,sans-serif;max-width:860px;margin:40px auto;padding:0 24px;color:#111827}
+h1{font-size:28px;margin:0}.meta{color:#6b7280;margin:6px 0 24px}.cards{display:flex;gap:12px;margin:16px 0 28px}
+.card{flex:1;border:1px solid #e5e7eb;border-radius:12px;padding:14px}.card b{display:block;font-size:26px}.good{color:#15803d}.badc{color:#b91c1c}
+h2{font-size:18px;margin-top:28px;border-bottom:2px solid #00aeef;padding-bottom:6px}ul{padding:0;list-style:none}li{border:1px solid #e5e7eb;border-radius:10px;padding:10px 14px;margin:8px 0}
+li.bad{border-left:4px solid #b91c1c}.why{font-family:Consolas,monospace;font-size:13px;color:#7f1d1d;margin-top:4px}.ai{font-size:14px;color:#374151;margin-top:6px}
+.foot{color:#9ca3af;font-size:12px;margin-top:32px}@media print{li{break-inside:avoid}}</style></head><body>
+<h1>Test report: ${esc(profile.repo.replace(/^local\//,''))}</h1><div class="meta">${esc(timeLabel(run.completed_at))} · generated by Tracefold</div>
+<div class="cards"><div class="card"><b>${run.tests.length}</b>behaviours tested</div><div class="card"><b class="good">${passing.length}</b>work</div><div class="card"><b class="badc">${failing.length}</b>do not work</div>${run.coverage?`<div class="card"><b>${run.coverage.percent_covered_display}%</b>of the code reached</div>`:''}</div>
+${failing.length?`<h2>Problems to fix (${failing.length})</h2><ul>${rows}</ul>`:'<h2>No problems found</h2>'}
+<h2>Working behaviours (${passing.length})</h2><ul>${ok}</ul>
+<div class="foot">AI assessments are advice to help you decide; the pass/fail results come from actually running the tests.</div></body></html>`
+  }
+  async function copyText(key:string,text:string){
+    try{await navigator.clipboard.writeText(text);setCopied(key);setTimeout(()=>setCopied(''),2500)}
+    catch{setManualCopy(text)}  // clipboard blocked: show the text so it can be copied by hand
+  }
+  async function checkAgain(){
+    if(!run?.suite_id)return
+    setRecheckError('')
+    try{
+      setRecheck('Reading your current project files…')
+      const fresh=await api<ExecutionProfile>('executions/profiles/'+profile.id+'/revision',{profile_hash:profile.profile_hash,ref:profile.requested_ref||'local'})
+      setRecheck('Preparing the environment (usually reused, so this is quick)…')
+      const ready=await api<ExecutionProfile>('executions/profiles/'+fresh.id+'/prepare',{profile_hash:fresh.profile_hash})
+      if(!ready.environment)throw new Error(ready.error||'The environment could not be prepared.')
+      setRecheck('Running the same approved tests on your current files…')
+      const sx=await api<{suite_hash:string}>('executions/suites/'+run.suite_id)
+      const done=await api<ExecutionProfile>('executions/profiles/'+fresh.id+'/runs',{profile_hash:ready.profile_hash,suite_id:run.suite_id,suite_hash:sx.suite_hash})
+      const latest=done.runs.at(-1)
+      if(latest)location.hash='#execution/'+done.id+'/'+latest.id
+    }catch(e){setRecheckError(e instanceof Error?e.message:String(e))}
+    finally{setRecheck('')}
+  }
   const [triageError,setTriageError]=useState('')
   const [localTriage,setLocalTriage]=useState<Record<string,{items:FailureVerdict[]}>>({})
 
@@ -150,11 +229,56 @@ export function ExecutionResults({profile,runId}:{profile:ExecutionProfile;runId
         </div>
       </div>}
       {run.error&&<p className="error" role="alert">{run.error}</p>}
-      {run.baseline_empty&&<p className="notice">No existing tests were collected. This run verifies only the approved generated cases.</p>}
+      {run.baseline_empty&&<p className="notice">This project has no tests of its own yet, so only the tests you approved ran.</p>}
       {run.suite_id&&<p className="provenance">{run.tests.filter(t=>t.origin==='existing').length} of the project’s own tests · {run.tests.filter(t=>t.origin==='generated').length} tests you approved</p>}
       <p className="muted">Several failing tests can share one cause, and code that no test reaches is not checked.</p>
-      <div className="action-group"><button className="button secondary" onClick={()=>downloadText('tracefold-run-'+run.id+'.json',JSON.stringify({repo:profile.repo,source:profile.source,run},null,2),'application/json')}>Download full report</button>{run.suite_id?<a className="button secondary" href={'#execution/'+profile.id+'/generate/'+run.suite_id}>Check again after fixing →</a>:<a className="button secondary" href={'#execution/'+profile.id}>Back to the project’s tests →</a>}</div>
+      {recheck&&<p className="progress" role="status">{recheck}</p>}<ErrorNotice message={recheckError}/>
+      <div className="action-group"><button className="button secondary" onClick={()=>downloadText('Tracefold report - '+profile.repo.replace(/^local\//,'').replaceAll('/','-')+'.html',reportHtml(),'text/html')}>Download report</button>{run.suite_id?<button className="button primary-cta" disabled={!!recheck} onClick={()=>void checkAgain()}>{recheck?'Checking…':'Check again after fixing'}</button>:<a className="button secondary" href={'#execution/'+profile.id}>Back to the project’s tests →</a>}</div>
     </article>
+    {run.comparison&&(()=>{
+      const c=run.comparison
+      const fixed=c.changes.filter(x=>x.before!=='passed'&&x.after==='passed')
+      const broke=c.changes.filter(x=>x.before==='passed'&&x.after!=='passed')
+      const still=run.tests.filter(t=>t.origin==='generated'&&t.status!=='passed').filter(t=>!broke.some(b=>b.id===t.id))
+      const label=(id:string)=>{const n=id.split('::').pop()||id;return suiteFiles?.scenarios[n]||n.replace(/^test_?\d*_?/,'').replaceAll('_',' ')}
+      return <section className="surface comparison-panel">
+        <div className="section-heading"><div><p className="eyebrow">Since the last check</p><h2>{fixed.length?`${fixed.length} fixed`:'Nothing newly fixed'}{broke.length?` · ${broke.length} newly broken`:''}</h2></div></div>
+        {!c.source_changed&&<p className="notice">The project files did not change since the last check, so the results are expected to be the same.</p>}
+        {fixed.length>0&&<><h3 className="compare-title good">Fixed ✓</h3><ul className="compare-list">{fixed.map(x=><li key={x.id}>{label(x.id)}</li>)}</ul></>}
+        {broke.length>0&&<><h3 className="compare-title bad">Newly broken: these worked before</h3><ul className="compare-list bad">{broke.map(x=><li key={x.id}>{label(x.id)}</li>)}</ul></>}
+        {still.length>0&&<><h3 className="compare-title">Still not working</h3><ul className="compare-list">{still.map(t=><li key={t.id}>{label(t.id)}</li>)}</ul></>}
+        {!c.same_environment&&<p className="field-help">The test environment was rebuilt between the two checks.</p>}
+      </section>})()}
+    {(()=>{
+      const failures=run.tests.filter(t=>t.status==='failed'||t.status==='error')
+      if(!failures.length)return null
+      const triage=localTriage[run.id]||run.triage||(suiteFiles?.verdicts.length?{items:suiteFiles.verdicts}:undefined)
+      const counts=triage?{bug:triage.items.filter(i=>i.verdict==='code_bug').length,test:triage.items.filter(i=>i.verdict==='wrong_expectation').length,unclear:triage.items.filter(i=>i.verdict==='unclear').length}:null
+      return <section className="surface failure-analysis">
+        <div className="section-heading"><div><p className="eyebrow">Problems found</p><h2>{failures.length} thing{failures.length>1?'s':''} to fix</h2></div></div>
+        {counts?<p><strong style={{color:'var(--danger)'}}>{counts.bug} likely bug{counts.bug===1?'':'s'} in the code</strong> · <strong style={{color:'var(--warning)'}}>{counts.test} likely wrong expectation{counts.test===1?'':'s'}</strong> · {counts.unclear} need your judgement. Each failure below carries its explanation. This is an AI assessment to guide you, not proof.</p>
+          :<><p>A failing test means the code and the approved expectation disagree. Tracefold can explain each failure in plain language and say which side is more likely wrong.</p>
+          <button className="button" disabled={!!triageJob} onClick={()=>{setTriageError('');void runJob<{items:FailureVerdict[]}>('executions/profiles/'+profile.id+'/runs/'+run.id+'/triage',{},setTriageJob as (j:Job)=>void)
+            .then(result=>setLocalTriage(v=>({...v,[run.id]:result}))).catch(e=>setTriageError(e instanceof Error?e.message:String(e))).finally(()=>setTriageJob(undefined))}}>Explain the failures</button></>}
+        <JobProgress job={triageJob}/>
+        <ErrorNotice message={triageError}/>
+        <ol className="problem-list">{failures.map(test=>{
+          const v=triage?.items.find(i=>test.id.endsWith('::'+i.test)&&(!i.path||test.id.includes(i.path)))
+          const name=test.id.split('::').pop()||test.id
+          return <li key={test.id} className={'problem '+(v?.verdict||'')}>
+            <div className="problem-head"><strong>{suiteFiles?.scenarios[name]||name.replace(/^test_?\d*_?/,'').replaceAll('_',' ')}</strong>
+              <button className="button secondary" style={{padding:'6px 14px',fontSize:'13px'}} onClick={()=>void copyText(test.id,fixRequest(test,v))}>{copied===test.id?'Copied ✓':'Copy fix request'}</button></div>
+            <p className="short-reason">{shortReason(test.detail)}</p>
+            {v&&<VerdictNote verdict={v}/>}
+          </li>})}</ol>
+        <div className="action-group" style={{marginTop:'10px'}}>
+          <button className="button secondary" onClick={()=>void copyText('all',failures.map(t=>fixRequest(t,triage?.items.find(i=>t.id.endsWith('::'+i.test)))).join('\n\n---\n\n'))}>{copied==='all'?'Copied ✓':'Copy all fix requests'}</button>
+        </div>
+        {manualCopy&&<div className="manual-copy"><p><strong>Copy this text</strong> (it is already selected; press Ctrl+C), then paste it into ChatGPT, Claude or your coding assistant.</p>
+          <textarea readOnly rows={12} value={manualCopy} ref={el=>{el?.focus();el?.select()}}/>
+          <button className="button secondary" onClick={()=>setManualCopy('')}>Close</button></div>}
+        <p className="field-help">Paste a fix request into ChatGPT, Claude or your coding assistant. After the code is fixed, click “Check again after fixing”.</p>
+      </section>})()}
     {run.suite_id&&<section className="surface delivery-export-card" style={{border:'1px solid var(--border)',margin:'16px 0'}}>
       <div className="section-heading">
         <div>
@@ -198,25 +322,7 @@ export function ExecutionResults({profile,runId}:{profile:ExecutionProfile;runId
         </button>
       </div>
     </section>}
-    {run.comparison&&<section className="surface comparison-panel"><div className="section-heading"><div><p className="eyebrow">Repair verification</p><h2>Same-suite comparison</h2></div><span className="badge">Unchanged approved tests</span></div><p>{run.comparison.complete?'Both executions completed':'Comparison includes an incomplete execution'} · {run.comparison.source_changed?'Source revision changed':'Same source revision'} · {run.comparison.same_environment?'Same environment':'Environment changed'}</p>
-      {run.comparison.changes.length?<div className="comparison-list">{run.comparison.changes.map(c=><div key={c.id}><strong>{caseName(c.id)}</strong><span><StatusBadge status={c.before}/> → <StatusBadge status={c.after}/></span></div>)}</div>:<p>No generated case outcomes changed.</p>}
-      <p>{run.comparison.added.length} generated cases added · {run.comparison.removed.length} removed{run.comparison.existing_inventory&&` · Existing inventory: ${run.comparison.existing_inventory.added.length} added / ${run.comparison.existing_inventory.removed.length} removed`}</p>
-    </section>}
-    {(()=>{
-      const failures=run.tests.filter(t=>t.status==='failed'||t.status==='error')
-      if(!failures.length)return null
-      const triage=localTriage[run.id]||run.triage
-      const counts=triage?{bug:triage.items.filter(i=>i.verdict==='code_bug').length,test:triage.items.filter(i=>i.verdict==='wrong_expectation').length,unclear:triage.items.filter(i=>i.verdict==='unclear').length}:null
-      return <section className="surface failure-analysis">
-        <div className="section-heading"><div><p className="eyebrow">What the failures mean</p><h2>{failures.length} failing test{failures.length>1?'s':''}</h2></div></div>
-        {counts?<p><strong style={{color:'var(--danger)'}}>{counts.bug} likely bug{counts.bug===1?'':'s'} in the code</strong> · <strong style={{color:'var(--warning)'}}>{counts.test} likely wrong expectation{counts.test===1?'':'s'}</strong> · {counts.unclear} need your judgement. Each failure below carries its explanation. This is an AI assessment to guide you, not proof.</p>
-          :<><p>A failing test means the code and the approved expectation disagree. Tracefold can explain each failure in plain language and say which side is more likely wrong.</p>
-          <button className="button" disabled={!!triageJob} onClick={()=>{setTriageError('');void runJob<{items:FailureVerdict[]}>('executions/profiles/'+profile.id+'/runs/'+run.id+'/triage',{},setTriageJob as (j:Job)=>void)
-            .then(result=>setLocalTriage(v=>({...v,[run.id]:result}))).catch(e=>setTriageError(e instanceof Error?e.message:String(e))).finally(()=>setTriageJob(undefined))}}>Explain the failures</button></>}
-        <JobProgress job={triageJob}/>
-        <ErrorNotice message={triageError}/>
-      </section>})()}
-    <section className="surface"><div className="section-heading"><div><p className="eyebrow">Per-test evidence</p><h2>Test results</h2></div><label className="compact-label">Show cases<select aria-label="Filter test results" value={filter} onChange={e=>setFilter(e.target.value)}><option value="all">All cases ({run.tests.length})</option><option value="attention">Needs review ({attention.length})</option><option value="passed">Passed ({run.tests.length-attention.length})</option></select></label></div>
+    <section className="surface"><div className="section-heading"><div><p className="eyebrow">Every test</p><h2>All test results</h2></div><label className="compact-label">Show cases<select aria-label="Filter test results" value={filter} onChange={e=>setFilter(e.target.value)}><option value="all">All cases ({run.tests.length})</option><option value="attention">Needs review ({attention.length})</option><option value="passed">Passed ({run.tests.length-attention.length})</option></select></label></div>
       <label htmlFor="case-search">Find a test</label><input id="case-search" type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search case name or file path"/><p className="field-help" role="status">Showing {visible.length} of {filtered.length} matching cases</p>
       {!visible.length&&<p className="empty-state">No cases match this filter. Choose All cases to view the execution inventory.</p>}
       {visible.map(test=><details className="test-result" key={test.id} open={test.status!=='passed'}><summary><StatusBadge status={test.status}/><strong>{caseName(test.id)}</strong><span className="case-origin">{test.origin==='generated'?'your approved test':'project’s own test'}</span></summary>{test.status!=='passed'&&<p className="short-reason">{shortReason(test.detail)}</p>}{(()=>{const v=(localTriage[run.id]||run.triage)?.items.find(i=>test.id.endsWith('::'+i.test)&&(!i.path||test.id.includes(i.path)));return v?<VerdictNote verdict={v}/>:null})()}<details className="tech-details"><summary>Technical details</summary><p className="location">{test.id} · {test.seconds??0}s</p><pre>{test.detail||'Assertions completed.'}</pre></details></details>)}

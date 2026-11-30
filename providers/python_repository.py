@@ -214,7 +214,7 @@ class PythonRepositoryProvider:
             survivors.append({'path':path,'line':mutant['line'],'code':mutant['code'],'change':mutant['what']+' (no test runs this line)',
                               'explanation':plain(mutant,path),'unreached':True})
         for index,(path,source,mutant) in enumerate(plan):
-            report('strength',f'Planted bug {index+1} of {len(plan)}: {Path(path).name} line {mutant["line"]}…',index,len(plan))
+            report('strength',f'Planting test bug {index+1} of {len(plan)} to see if the tests notice…',index,len(plan))
             outcome=self._trial(snapshot,config,environment,suite['files'],suite['id'],quick,
                                 mutation={'path':path,'content':apply(source,mutant)})
             detected=bool(outcome['collection_error']) or any(outcome['results'].get(name,{}).get('status')!='passed' for name in passing)

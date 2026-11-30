@@ -34,21 +34,21 @@ export function StrengthPanel({profile,suite,locked,onSuite}:{profile:ExecutionP
   }
   const color=!strength?undefined:strength.score>=80?'var(--success)':strength.score>=60?'var(--warning)':'var(--danger)'
   return <section className="surface strength-panel" style={{marginTop:'14px'}}>
-    <div className="section-heading"><div><p className="eyebrow">Test strength</p><h3 style={{margin:0}}>Would these tests catch a new bug?</h3></div>
+    <div className="section-heading"><div><p className="eyebrow">Protection score</p><h3 style={{margin:0}}>How well do these tests protect your project?</h3></div>
       {strength&&<strong style={{fontSize:'26px',color}}>{strength.score}%</strong>}</div>
-    {!strength&&<p>Line coverage only says code ran. Tracefold plants small, realistic bugs one at a time (a <code>&lt;</code> that becomes <code>&lt;=</code>, a wrong number, a missing <code>not</code>) in the lines your tests run, and counts how many the tests notice.</p>}
+    {!strength&&<p>A passing test only proves something if it would fail when the code is wrong. Tracefold makes small deliberate mistakes in your code, one at a time, and counts how many the tests notice. Higher is better.</p>}
     {strength&&<>
       <p><strong>The tests caught {strength.caught} of {strength.total} planted bugs.</strong> {strength.line_coverage?`They run ${strength.line_coverage}% of the lines. `:''}
         {strength.survivors.length?`${strength.survivors.length} changes went unnoticed${missing?`, and ${missing} line(s) never run`:''}.`:'Every planted bug was caught.'}</p>
       <div aria-hidden="true" style={{height:'8px',borderRadius:'4px',background:'var(--border,var(--border))',overflow:'hidden',margin:'6px 0 10px'}}><div style={{height:'100%',width:strength.score+'%',background:color}}/></div>
-      {strength.survivors.length>0&&<details open={strength.survivors.length<=6}><summary>Changes no test noticed ({strength.survivors.length})</summary>
+      {strength.survivors.length>0&&<details open={strength.survivors.length<=6}><summary>Mistakes no test noticed ({strength.survivors.length})</summary>
         <ul style={{margin:'8px 0',paddingLeft:'18px'}}>{strength.survivors.slice(0,25).map(s=><li key={s.path+s.line+s.change} style={{marginBottom:'4px'}}>{s.path.split('/').at(-1)} line {s.line}: {s.change} in <code>{s.code}</code></li>)}</ul></details>}
     </>}
     <JobProgress job={job}/>
     <ErrorNotice message={error}/>
     <div className="action-group">
-      <button className={'button '+(strength?'secondary':'')} disabled={busy} onClick={()=>void measure()}>{strength?'Measure again':'Measure test strength'}</button>
-      {strength&&(strength.survivors.length>0||missing>0)&&<button className="button" disabled={busy} onClick={()=>void strengthen()}>Write tests for these gaps</button>}
+      <button className={'button '+(strength?'secondary':'')} disabled={busy} onClick={()=>void measure()}>{strength?'Measure again':'Measure protection'}</button>
+      {strength&&(strength.survivors.length>0||missing>0)&&<button className="button" disabled={busy} onClick={()=>void strengthen()}>Add tests to close these gaps</button>}
     </div>
     {strength&&(strength.survivors.length>0||missing>0)&&<p className="field-help">Creates a new draft: your approved tests stay unchanged, new tests are added and checked against your code, and you review them before they count.</p>}
   </section>

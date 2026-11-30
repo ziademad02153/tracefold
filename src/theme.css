@@ -141,3 +141,26 @@ pre, .test-code { background: #0f1115; color: #e5e7eb; border-radius: var(--radi
 .approved-behaviours li strong { font-weight: 600; color: var(--ink); }
 .suite-plan, .suite-plan li, .suite-plan strong { font-family: inherit !important; }
 .environment-strip { background: var(--surface) !important; border: 1px solid var(--border) !important; box-shadow: var(--shadow); }
+
+.review-guide { margin: 12px 0; }
+.review-group-title { margin: 18px 0 4px; font-size: 16px; color: var(--danger); }
+.review-passing > summary { padding: 4px 0; }
+.review-passing { margin-top: 14px; }
+
+.problem-list { list-style: none; padding: 0; margin: 14px 0 0; display: grid; gap: 10px; }
+.problem { border: 1px solid var(--border); border-left: 4px solid var(--danger); border-radius: var(--radius-sm); padding: 12px 14px; background: #fff; }
+.problem.wrong_expectation { border-left-color: var(--warning); }
+.problem.unclear { border-left-color: var(--subtle); }
+.problem-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.problem-head strong { color: var(--ink); font-weight: 650; }
+.welcome { padding: 32px; border-color: #b6e6f7; }
+.welcome h2 { font-size: 28px; margin: 6px 0 10px; }
+.welcome > p { font-size: 16px; max-width: 760px; }
+.link-button { background: none; border: none; padding: 0; color: var(--accent-strong); font: inherit; font-weight: 650; cursor: pointer; text-decoration: underline; }
+.compare-title { font-size: 15px; margin: 14px 0 4px; }
+.compare-title.good { color: var(--success); }
+.compare-title.bad { color: var(--danger); }
+.compare-list { margin: 0; padding-left: 20px; color: var(--ink); }
+.compare-list.bad li { color: var(--danger); }
+.manual-copy { margin-top: 12px; padding: 14px; border: 1px solid #b6e6f7; background: var(--accent-soft); border-radius: var(--radius-sm); }
+.manual-copy textarea { font-family: ui-monospace, Consolas, monospace; font-size: 12px; background: #fff; color: var(--ink); }

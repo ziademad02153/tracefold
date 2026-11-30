@@ -191,6 +191,12 @@ def list_projects():
                 for repo in connection.scalars(select(projects.c.repo))]
 
 
+@app.post("/api/projects/demo")
+def connect_demo_project():
+    """Adds the bundled demo project (a small oven controller with one deliberate bug)."""
+    return connect_repository(ConnectRepository(repo=str(root / "examples" / "demo-oven")))
+
+
 @app.post("/api/projects")
 def connect_repository(request: ConnectRepository):
     repo = repository_name(request.repo)

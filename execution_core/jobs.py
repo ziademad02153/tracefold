@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from sqlalchemy import Column, JSON, MetaData, String, Table, select, update
 
-from .contracts import PROGRESS, ProviderError
+from .contracts import PROGRESS, Cancelled, ProviderError
 
 ACTIVE = ('queued', 'running')
 log = logging.getLogger('tracefold.jobs')
@@ -66,12 +66,17 @@ class JobManager:
 
     def _run(self, job_id, work):
         def reporter(**progress):
+            # Progress reports are the cancellation points: long work stops at its next step.
+            if self.get(job_id).get('cancel_requested'):
+                raise Cancelled()
             self._update(job_id, progress={key: value for key, value in progress.items() if value is not None}, updated_at=now())
         token = PROGRESS.set(reporter)
         self._update(job_id, 'running', started_at=now(), progress={'stage': 'started', 'message': 'Starting…'})
         try:
             result = work()
             self._update(job_id, 'succeeded', finished_at=now(), result=result, progress={'stage': 'done', 'message': 'Finished.'})
+        except Cancelled:
+            self._update(job_id, 'cancelled', finished_at=now(), error='Stopped at your request. Results saved before this run are unchanged.')
         except ProviderError as failure:
             self._update(job_id, 'failed', finished_at=now(), error=str(failure))
         except Exception:  # never leave a job running; details go to the server log only
@@ -79,6 +84,12 @@ class JobManager:
             self._update(job_id, 'failed', finished_at=now(), error='The operation failed unexpectedly. Saved results are unchanged; check the server log and retry.')
         finally:
             PROGRESS.reset(token)
+
+    def cancel(self, job_id):
+        job = self.get(job_id)
+        if job['state'] in ACTIVE:
+            self._update(job_id, cancel_requested=True, progress={**job.get('progress', {}), 'message': 'Stopping after the current step…'})
+        return self.get(job_id)
 
     def _public(self, row):
         return {'id': row.id, 'kind': row.kind, 'subject': row.subject, 'repo': row.repo, 'state': row.state, **row.payload}

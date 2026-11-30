@@ -56,6 +56,10 @@ class ProviderError(ValueError):
     pass
 
 
+class Cancelled(BaseException):
+    """The person stopped the job. Deliberately not an Exception, so retry/skip handlers never swallow it."""
+
+
 class Provider(Protocol):
     id: str
     version: str

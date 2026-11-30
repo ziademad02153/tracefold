@@ -176,6 +176,24 @@ def boundaries(source,limit=40):
     return [{**item,'instruction':'test exactly at, just below and just above this value'} for item in list(unique.values())[:limit]]
 
 
+def documented_rules(source,limit=40):
+    """Rules stated in docstrings (bullets and must/should/never sentences): each needs a test checking every effect."""
+    try:
+        tree=ast.parse(source)
+    except SyntaxError:
+        return []
+    rules=[]
+    for node in [tree,*[n for n in ast.walk(tree) if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef))]]:
+        doc=ast.get_docstring(node) or ''
+        owner=getattr(node,'name','module')
+        for line in doc.splitlines():
+            text=line.strip().lstrip('-*• ').strip()
+            if len(text)>12 and (line.strip()[:1] in '-*•' or any(w in text.lower() for w in (' must ',' should ',' never ',' always ',' only ',' at least ',' at most ',' otherwise '))):
+                rules.append({'where':owner,'rule':text[:240]})
+    unique=list({r['rule']:r for r in rules}.values())
+    return unique[:limit]
+
+
 def _source_entry(module,full):
     entry={'path':module['id'],'module':module['module'],'sha256':hashlib.sha256(module['source'].encode()).hexdigest()}
     if full:
@@ -298,6 +316,11 @@ SYSTEM_PROMPT = (
     'Every test must pass or fail on its own, in any order: if the module keeps state (module-level collections, counters, '
     'singletons, files) and offers a reset/clear function, call it at the start of every test, and never rely on ids or '
     'counts created by other tests. '
+    'Use documented_rules: every rule needs at least one test that sets up the situation the rule describes and asserts EVERY '
+    'effect the rule names (for example "stop the oven and switch the heater off" needs both assertions, with the heater '
+    'turned on first so the check is meaningful). '
+    'Never write a test that confirms behaviour a comment, TODO or name admits is wrong; assert the documented correct '
+    'behaviour instead, so the defect shows up as a failing test. '
     'Use boundary_checklist: for each listed comparison against a fixed number, include inputs exactly at, just below and just '
     'above that value through the public API, with the documented expected result. '
     'Match documented return conventions exactly: if failures are reported by returning an error object, raising, or a falsy '
@@ -377,6 +400,7 @@ def _shard(snapshot,config,environment,request,policy,file_path,trial,modules,tr
     messages=[{'role':'system','content':SYSTEM_PROMPT+(GUI_TIP if is_gui else '')+tips},
               {'role':'user','content':json.dumps({'intent':request['intent'],'context':context,
                   'boundary_checklist':boundaries(next((m['source'] for m in modules.values() if m['id']==request['selection'][0]),'')),
+                  'documented_rules':documented_rules(next((m['source'] for m in modules.values() if m['id']==request['selection'][0]),'')),
                   'installed_packages':environment['manifest'].get('packages',[])[:80],'python':environment['manifest'].get('python')})}]
     plan,attempts=_request_plan(messages,policy,started)
     descriptions={case.name:case.description for case in plan.scenarios}
@@ -445,7 +469,7 @@ def _complete_coverage(snapshot,config,environment,policy,trial,modules,tracer,m
         if not missing or source is None:
             return None
         blocks=_missing_blocks(source,missing)
-        report('coverage',f'{len(missing)} line(s) of {module_path.split("/")[-1]} never run; writing tests for those paths…')
+        report('coverage',f'Adding tests for parts of {module_path.split("/")[-1]} the first tests did not reach…')
         follow=messages+[{'role':'assistant','content':json.dumps({'title':'existing tests','scenarios':[],'test_code':code})},
                          {'role':'user','content':COVERAGE_INSTRUCTION+'\nNever-executed blocks:\n'+json.dumps(blocks)}]
         plan,_=_request_plan(follow,policy,monotonic())
@@ -522,7 +546,7 @@ def generate(snapshot,config,environment,request,key,policy,trial=None,tracer=No
         kept={(f['path'],n) for f in files for n in _names(f['content'])}
         scenarios=[s for s in scenarios if any(s['name']==n for _,n in kept)]
         checks=[c for c in checks if any(c['path']==f['path'] for f in files)]
-    report('generate','Validating the draft suite…',len(selection),len(selection))
+    report('generate','Final checks…',len(selection),len(selection))
     metadata={'title':title if len(selection)==1 else f'Draft tests for {len(files)} modules',
               'scenarios':scenarios,'context':{'selected':selected,'scope':'One module per generation call with one-hop local imports'},
               'test_directory':directory,'component_root':config['component_root'],'model':model_settings.model('test_model'),
@@ -551,7 +575,7 @@ def review(snapshot,config,environment,suite,rejected,corrections,policy,trial=N
         if drop:
             code=remove_tests(code,drop)
         if fix:
-            report('review',f'Rewriting {len(fix)} corrected test(s) in {path.split("/")[-1]}…')
+            report('review',f'Rewriting {len(fix)} test(s) as you described…')
             messages=[{'role':'system','content':SYSTEM_PROMPT},
                       {'role':'user','content':json.dumps({'sources':[{'path':m['id'],'source':m['source']} for m in modules.values()
                                                                        if m['module'] in code][:6]})},

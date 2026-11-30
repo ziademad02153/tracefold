@@ -128,17 +128,17 @@ def create_execution_router(service, connected, jobs=None):
     @router.post('/profiles/{key}/suites',status_code=202)
     def generate_suite(key:str,request:GenerateSuite):
         item=profile(key)
-        return jobs.submit('generate',key,item['repo'],lambda:service.generate_suite(key,request.profile_hash,request.request),'Generating draft tests')
+        return jobs.submit('generate',key,item['repo'],lambda:service.generate_suite(key,request.profile_hash,request.request),'Generating tests')
 
     @router.post('/suites/{key}/review',status_code=202)
     def review_suite(key:str,request:SuiteReview):
         item=suite(key)
-        return jobs.submit('review',key,item['repo'],lambda:service.review_suite(key,request.suite_hash,request.rejected,request.corrections),'Applying your review')
+        return jobs.submit('review',key,item['repo'],lambda:service.review_suite(key,request.suite_hash,request.rejected,request.corrections),'Saving your decisions')
 
     @router.post('/profiles/{key}/runs/{run_id}/triage',status_code=202)
     def triage_run(key:str,run_id:str):
         item=profile(key)
-        return jobs.submit('triage',run_id,item['repo'],lambda:service.triage_run(key,run_id),'Explaining failures')
+        return jobs.submit('triage',run_id,item['repo'],lambda:service.triage_run(key,run_id),'Explaining the problems')
 
     @router.post('/profiles/{key}/suites/{suite_id}/strength',status_code=202)
     def measure_strength(key:str,suite_id:str):
@@ -154,6 +154,12 @@ def create_execution_router(service, connected, jobs=None):
     def list_jobs(repo:str,active:bool=True):
         connected(repo)
         return jobs.list(repo,active)
+
+    @router.post('/jobs/{key}/cancel')
+    def cancel_job(key:str):
+        item=perform(lambda:jobs.get(key))
+        connected(item['repo'])
+        return jobs.cancel(key)
 
     @router.get('/jobs/{key}')
     def read_job(key:str):
@@ -206,7 +212,7 @@ def create_execution_router(service, connected, jobs=None):
     @router.post('/profiles/{key}/auto-pipeline',status_code=202)
     def auto_pipeline(key:str,request:ApproveProfile):
         item=profile(key)
-        return jobs.submit('pipeline',key,item['repo'],lambda:service.auto_pipeline(key,request.profile_hash),'Preparing and generating draft tests')
+        return jobs.submit('pipeline',key,item['repo'],lambda:service.auto_pipeline(key,request.profile_hash),'Generating tests')
 
     @router.post('/profiles/{key}/unlock')
     def unlock(key:str):

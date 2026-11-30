@@ -1,7 +1,7 @@
 import {api} from './api'
 
 export type JobProgressInfo={stage?:string;message?:string;current?:number;total?:number}
-export type Job<T=unknown>={id:string;kind:string;subject:string;repo:string;state:'queued'|'running'|'succeeded'|'failed'|'interrupted';
+export type Job<T=unknown>={id:string;kind:string;subject:string;repo:string;state:'queued'|'running'|'succeeded'|'failed'|'interrupted'|'cancelled';
   label:string;created_at:string;started_at?:string;finished_at?:string;progress?:JobProgressInfo;result?:T;error?:string}
 
 const sleep=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms))
@@ -17,6 +17,10 @@ export async function waitForJob<T>(job:Job<T>,onUpdate?:(job:Job<T>)=>void):Pro
     catch(error){if(++failures>=5)throw error}
   }
   onUpdate?.(current)
+  if(typeof Notification!=='undefined'&&Notification.permission==='granted'&&document.hidden){
+    // Let people who left the tab know the long operation has finished.
+    new Notification('Tracefold',{body:current.state==='succeeded'?`${current.label}: finished.`:`${current.label}: ${current.error||'did not finish.'}`})
+  }
   if(current.state!=='succeeded')throw new Error(current.error||'The operation did not finish.')
   return current.result as T
 }
