@@ -11,7 +11,8 @@ const RULES:{match:RegExp;title:string;action:string}[]=[
   {match:/collected cases and execution evidence do not reconcile|inventories differ/i,title:'The test run was incomplete, so the result is not trusted.',action:'Run it again. If it repeats, a test may be stopping the run (for example by exiting the process).'},
   {match:/interrupted by a restart|restarted before this job finished/i,title:'Tracefold restarted while this was running.',action:'Start it again. Results saved before the restart are unchanged.'},
   {match:/local project directory not found|directory does not exist/i,title:'That folder could not be found.',action:'Check the path (for example E:\\Projects\\MyApp) and that this computer can open it.'},
-  {match:/prepare the environment|prepare a supported environment|environment .*does not match|no longer exists. prepare/i,title:'The project environment needs to be prepared again.',action:'Use “Prepare environment & generate draft tests”, or Environment & runs → rebuild.'},
+  {match:/prepare the environment|prepare a supported environment|environment .*does not match|no longer exists. prepare/i,title:'The project environment needs to be prepared again.',action:'On the project page click “Start: generate tests”; the environment is rebuilt automatically.'},
+  {match:/source identity changed|cached snapshot content changed/i,title:'The project files changed since this test setup was made.',action:'Go back to the project page and click “Generate new tests” to use the current files. Earlier results are kept.'},
   {match:/measure test strength for this exact suite first/i,title:'Measure test strength first.',action:'Click “Measure test strength”, then “Write tests for these gaps”.'},
 ]
 

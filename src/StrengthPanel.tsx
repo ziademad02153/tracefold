@@ -32,7 +32,7 @@ export function StrengthPanel({profile,suite,locked,onSuite}:{profile:ExecutionP
     try{const draft=await runJob<RepositorySuite>('executions/profiles/'+profile.id+'/suites/'+suite.id+'/strengthen',{},j=>setJob(j as Job));onSuite(draft,true)}
     catch(e){setError(e instanceof Error?e.message:String(e))}finally{setJob(undefined)}
   }
-  const color=!strength?undefined:strength.score>=80?'#166534':strength.score>=60?'#92400e':'#991b1b'
+  const color=!strength?undefined:strength.score>=80?'var(--success)':strength.score>=60?'var(--warning)':'var(--danger)'
   return <section className="surface strength-panel" style={{marginTop:'14px'}}>
     <div className="section-heading"><div><p className="eyebrow">Test strength</p><h3 style={{margin:0}}>Would these tests catch a new bug?</h3></div>
       {strength&&<strong style={{fontSize:'26px',color}}>{strength.score}%</strong>}</div>
@@ -40,7 +40,7 @@ export function StrengthPanel({profile,suite,locked,onSuite}:{profile:ExecutionP
     {strength&&<>
       <p><strong>The tests caught {strength.caught} of {strength.total} planted bugs.</strong> {strength.line_coverage?`They run ${strength.line_coverage}% of the lines. `:''}
         {strength.survivors.length?`${strength.survivors.length} changes went unnoticed${missing?`, and ${missing} line(s) never run`:''}.`:'Every planted bug was caught.'}</p>
-      <div aria-hidden="true" style={{height:'8px',borderRadius:'4px',background:'var(--border,#e2e8f0)',overflow:'hidden',margin:'6px 0 10px'}}><div style={{height:'100%',width:strength.score+'%',background:color}}/></div>
+      <div aria-hidden="true" style={{height:'8px',borderRadius:'4px',background:'var(--border,var(--border))',overflow:'hidden',margin:'6px 0 10px'}}><div style={{height:'100%',width:strength.score+'%',background:color}}/></div>
       {strength.survivors.length>0&&<details open={strength.survivors.length<=6}><summary>Changes no test noticed ({strength.survivors.length})</summary>
         <ul style={{margin:'8px 0',paddingLeft:'18px'}}>{strength.survivors.slice(0,25).map(s=><li key={s.path+s.line+s.change} style={{marginBottom:'4px'}}>{s.path.split('/').at(-1)} line {s.line}: {s.change} in <code>{s.code}</code></li>)}</ul></details>}
     </>}

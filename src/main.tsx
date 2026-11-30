@@ -2,6 +2,7 @@ import {ServerStatus} from './ServerStatus'
 import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './style.css'
+import './theme.css'
 import { api } from './api'
 import { Workbench } from './Workbench'
 import type { ExecutionActivity } from './executionTypes'
@@ -171,8 +172,8 @@ function App() {
   }
 
   const projectLink = (repo:string) => '#project/' + encodeURIComponent(repo)
-  const title = (page === 'tests'||page === 'generated') ? 'Tests' : page === 'execution' ? (focusRunId==='generate'?'Generated tests':focusRunId?'Test results':'Test environment') : page === 'testing' ? 'Focused file testing' : page === 'test-session' ? 'Test suite and evidence' : page === 'connect' ? 'Add a project' :
-    page === 'history' ? 'Saved code reviews' : page === 'ai-review' ? 'AI Review' : page === 'project' ? 'Project overview' : page === 'runs' ? 'Runs' : page === 'report' ? 'AI review report' : 'Projects'
+  const title = (page === 'tests'||page === 'generated') ? 'Tests' : page === 'execution' ? (focusRunId==='generate'?'Review tests':focusRunId?'Run results':'Test setup') : page === 'testing' ? 'Focused file testing' : page === 'test-session' ? 'Test suite and evidence' : page === 'connect' ? 'Add a project' :
+    page === 'history' ? 'Saved code reviews' : page === 'ai-review' ? 'Pull request review' : page === 'project' ? 'Project' : page === 'runs' ? 'Run history' : page === 'report' ? 'AI review report' : 'Projects'
 
   return <>
     <a className="skip-link" href="#main-content" onClick={event => { event.preventDefault(); document.getElementById("main-content")?.focus() }}>Skip to content</a>
@@ -188,7 +189,7 @@ function App() {
       {error&&['projects','report','history','ai-review'].includes(page)&&<button className="button secondary" disabled={loading||pending||reviewing} onClick={()=>setRefreshVersion(v=>v+1)}>Retry loading page</button>}
       {page==='projects'&&projectNotice&&<p className="notice" role="status">{projectNotice}</p>}
       {loading && <p role="status">Loading…</p>}
-      {!loading && !error && (page === '' || page === 'projects' ) && repos.length === 0 && <p>No repositories connected. Use Connect repository to get started.</p>}
+      {!loading && !error && (page === '' || page === 'projects' ) && repos.length === 0 && <p>No projects yet. Click “Add project” to test your first one.</p>}
       {page === 'connect' && !invalidRoute && <form className="surface" onSubmit={event => {
         event.preventDefault()
         void mutate(async () => {
@@ -198,25 +199,25 @@ function App() {
       }}>
         <div style={{display:'flex',gap:'8px',marginBottom:'18px'}}>
           <button type="button" className={`button ${connectMode==='local'?'':'secondary'}`} onClick={()=>{setConnectMode('local');setRepoInput('')}}>
-            Local Directory Workspace
+            Folder on this computer
           </button>
           <button type="button" className={`button ${connectMode==='github'?'':'secondary'}`} onClick={()=>{setConnectMode('github');setRepoInput('')}}>
-            Public GitHub Repository
+            GitHub repository
           </button>
         </div>
 
         {connectMode === 'local' ? <>
-          <h2>Import a local project directory</h2>
+          <h2>Add a project folder</h2>
           <p>Paste the path of a Python project folder on this computer (e.g. <code>E:\Projects\MyApp</code>, <code>C:\Users\...\app</code>, or <code>./my_app</code>). Tracefold reads the code, writes draft tests for you to review, and runs them in a separate environment so your own setup is not changed.</p>
-          <label htmlFor="repo-url">Local folder path</label>
+          <label htmlFor="repo-url">Folder path</label>
           <div className="row">
             <input id="repo-url" disabled={pending} required placeholder="E:\Projects\MyApp or ./path" value={repoInput} onChange={event => setRepoInput(event.target.value)} />
             <button className="button" disabled={pending||!repoInput.trim()}>{pending ? 'Importing…' : 'Add project'}</button>
             <a href="#projects">Cancel</a>
           </div>
         </> : <>
-          <h2>Connect a public GitHub repository</h2>
-          <p>Paste a repository URL or enter owner/repository. Private repository access is not available in this connector.</p>
+          <h2>Add a GitHub repository</h2>
+          <p>Paste the repository link (for example https://github.com/owner/project). Only public repositories are supported for now.</p>
           <label htmlFor="repo-url">GitHub repository</label>
           <div className="row">
             <input id="repo-url" disabled={pending} required placeholder="https://github.com/owner/repo" value={repoInput} onChange={event => setRepoInput(event.target.value)} />
@@ -244,10 +245,10 @@ function App() {
         </article>)}
       </>}
       {page === 'ai-review' && !invalidRoute && <>
-        <p className="page-help">Ask the local model to review a saved pull request change. Findings are advisory and separate from executed test results.</p>
-        <div className="row section"><div><h2>{project}</h2><p>Up to 30 recently updated pull requests, including closed changes.</p></div><button className="button secondary" disabled={pending || loading} onClick={() => setRefreshVersion(value => value + 1)}>Refresh list</button></div>
+        <p className="page-help">The AI reads a pull request (a proposed code change on GitHub) and points out likely problems. This is advice, not a test result.</p>
+        <div className="row section"><div><h2>{project}</h2><p>The 30 most recently updated pull requests.</p></div><button className="button secondary" disabled={pending || loading} onClick={() => setRefreshVersion(value => value + 1)}>Refresh list</button></div>
         {pullError && <p className="error" role="alert">{pullError} Saved reports remain available below.</p>}
-        {!loading && !pullError && pulls.length === 0 && <div className="surface empty"><h2>No pull requests to review yet</h2><p>AI Review needs a pull request. Repository testing does not: use Tests to run existing tests or generate new ones.</p><div className="action-group"><a className="button" href={'#tests/'+encodeURIComponent(project)}>Test repository without a PR →</a><a className="button secondary" href={"https://github.com/" + project + "/pulls"} target="_blank" rel="noreferrer">View pull requests on GitHub ↗</a></div></div>}
+        {!loading && !pullError && pulls.length === 0 && <div className="surface empty"><h2>No pull requests to review yet</h2><p>This project has no pull requests on GitHub. You can still test it from the project page.</p><div className="action-group"><a className="button primary-cta" href={'#project/'+encodeURIComponent(project)}>Test the project →</a><a className="button secondary" href={"https://github.com/" + project + "/pulls"} target="_blank" rel="noreferrer">View pull requests on GitHub ↗</a></div></div>}
         {pulls.map(pull => <article className="surface row" key={pull.number}><div><h2>#{pull.number} · {pull.title}</h2><p>Base {pull.base.slice(0,7)} / Head {pull.head.slice(0,7)}</p></div>
           <button className="button" disabled={pending} onClick={() => void mutate(async () => {
             const created = await api<Report>('reports',{repo:project,number:pull.number})

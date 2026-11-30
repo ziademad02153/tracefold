@@ -40,7 +40,7 @@ export function RepositoryExecution({repo,profileId,views,focusRunId,focusSuiteI
   const generating=!!profileId&&focusRunId==='generate',resultId=profileId&&focusRunId&&!generating?focusRunId:undefined
   const latest=profile?.runs.at(-1),progress=busy||childBusy||(['preparing','running','generating'].includes(profile?.state||'')?'Operation in progress':'')
   return <div className="repository-execution">
-    {activeRepo&&<><div className="project-identity"><p className="eyebrow">{resultId?'Execution report':generating?'Generated tests':'Repository tests'}</p><h2><a href={'#project/'+encodeURIComponent(activeRepo)}>{activeRepo}</a></h2></div><ProjectNavigation repo={activeRepo} active={resultId?'runs':'tests'}/></>}
+    {activeRepo&&<><div className="project-identity"><p className="eyebrow">{resultId?'Run results':generating?'Review tests':'Test setup'}</p><h2><a href={'#project/'+encodeURIComponent(activeRepo)}>{activeRepo.replace(/^local\//,'')}</a></h2></div><ProjectNavigation repo={activeRepo} active={resultId?'runs':'tests'}/></>}
     {loading&&<p role="status">Loading execution workspace…</p>}
     {error&&<div className="error" role="alert" style={{display:'flex',justifyContent:'space-between',alignItems:'center',flexWrap:'wrap',gap:'10px'}}>
       <ErrorNotice message={error}/>
@@ -66,15 +66,15 @@ export function RepositoryExecution({repo,profileId,views,focusRunId,focusSuiteI
       <section className="surface"><div className="section-heading"><h2>Saved environments</h2><span>{historyUnavailable?'Unavailable':profiles.length+' configurations'}</span></div>{!profiles.length&&!historyUnavailable&&<p className="empty-state">No environments yet. Inspect the repository above to prepare its first execution profile.</p>}{profiles.map(p=><article className="environment-row" key={p.id}><div><h3>{p.requested_ref||'Snapshot '+p.source.revision.slice(0,12)}</h3><p>{views[p.provider_id]?.label||p.provider_id} · {p.runs.length} runs · {timeLabel(p.created_at)}</p><p className="muted">Source {p.source.revision.slice(0,12)} · Environment {p.id.slice(0,8)}</p></div><StatusBadge status={p.state}/><a className="button secondary" href={'#execution/'+p.id}>Open environment →</a></article>)}</section>
     </>}
     {profile&&<>
-      <section className="environment-strip"><div><span className="eyebrow">Execution environment</span><h3>{profile.requested_ref||'Source '+profile.source.revision.slice(0,12)}</h3><p>{views[profile.provider_id]?.label||profile.provider_id} · {profile.source.revision.slice(0,12)} · Created {timeLabel(profile.created_at)}</p></div><StatusBadge status={profile.state}/>{latest&&<a className="button secondary" href={'#execution/'+profile.id+'/'+latest.id}>View latest result →</a>}<a className="button secondary" href={'#tests/'+encodeURIComponent(profile.repo)+'/copy/'+profile.id}>Change configuration →</a><a className="button secondary" href={'#tests/'+encodeURIComponent(profile.repo)+'/new'}>+ New configuration</a></section>
+      <section className="environment-strip"><div><span className="eyebrow">Test setup</span><h3>{profile.requested_ref==='local'?'Project files as of '+timeLabel(profile.created_at):profile.requested_ref?'Branch '+profile.requested_ref:'Version '+profile.source.revision.slice(0,12)}</h3><p>{views[profile.provider_id]?.label||profile.provider_id} · {profile.source.revision.slice(0,12)} · Created {timeLabel(profile.created_at)}</p></div><StatusBadge status={profile.state}/>{latest&&<a className="button secondary" href={'#execution/'+profile.id+'/'+latest.id}>View latest result →</a>}<a className="button secondary" href={'#tests/'+encodeURIComponent(profile.repo)+'/copy/'+profile.id}>Change setup →</a><a className="button secondary" href={'#tests/'+encodeURIComponent(profile.repo)+'/new'}>+ New setup</a></section>
       {profile.error&&<ErrorNotice message={profile.error}/>}
       <JobProgress job={pipelineJob}/>
       {profile.state==='interrupted'&&<p className="notice">The last operation was interrupted. Earlier evidence is retained; retry preparation or execution.</p>}
       {!profile.environment&&!generating&&!resultId&&views[profile.provider_id]?.supportsGeneration&&<section className="surface auto-pipeline-card">
         <div className="section-heading">
           <div>
-            <p className="eyebrow">Automated verification</p>
-            <h2>Project test pipeline</h2>
+            <p className="eyebrow">Tests</p>
+            <h2>Set up and generate tests</h2>
           </div>
           <span className="badge">Not prepared</span>
         </div>
@@ -100,15 +100,15 @@ export function RepositoryExecution({repo,profileId,views,focusRunId,focusSuiteI
         <details style={{marginTop:'14px'}}><summary>Review environment configuration details</summary><pre>{JSON.stringify(profile.config,null,2)}</pre></details>
       </section>}
       {profile.environment&&<>
-        {(generating||resultId)&&<div style={{marginBottom:'16px'}}><a className="button secondary" href={'#execution/'+profile.id}>← Back to pipeline</a></div>}
+        {(generating||resultId)&&<div style={{marginBottom:'16px'}}><a className="button secondary" href={'#execution/'+profile.id}>← Back to test setup</a></div>}
         {!generating&&!resultId&&<>
           {views[profile.provider_id]?.supportsGeneration&&<section className="surface auto-pipeline-card">
             <div className="section-heading">
               <div>
-                <p className="eyebrow">Automated verification</p>
-                <h2>Project test pipeline</h2>
+                <p className="eyebrow">Tests</p>
+                <h2>Generate or run tests</h2>
               </div>
-              <span className="badge">{profile.environment.target==='docker-linux'?'Docker sandbox':'Isolated virtualenv'}</span>
+              <span className="badge">{profile.environment.target==='docker-linux'?'Sealed container':'Separate environment'}</span>
             </div>
             <p>
               Generates draft tests for every eligible module. Review and approve them on the next screen; only approved tests run.
@@ -126,10 +126,10 @@ export function RepositoryExecution({repo,profileId,views,focusRunId,focusSuiteI
                 Generate draft tests
               </button>
               <button className="button secondary" disabled={running} onClick={()=>void action('Running existing tests',async()=>completedRun(await api<ExecutionProfile>('executions/profiles/'+profile.id+'/runs',{profile_hash:profile.profile_hash})))}>
-                {profile.runs.some(r=>!r.suite_id)?'Re-run baseline tests':'Run baseline tests'}
+                {profile.runs.some(r=>!r.suite_id)?'Run the project’s own tests again':'Run the project’s own tests'}
               </button>
               <a className="button secondary" href={'#execution/'+profile.id+'/generate'}>
-                Choose modules manually →
+                Choose which files to test →
               </a>
             </div>
           </section>}

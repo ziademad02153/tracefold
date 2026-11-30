@@ -33,8 +33,8 @@ export function BehaviourReview({suite,locked,onApply}:{suite:RepositorySuite;lo
     <div className="review-summary" style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(170px,1fr))',gap:'10px',margin:'10px 0'}}>
       <div className="surface" style={{padding:'10px 12px'}}><strong style={{fontSize:'20px'}}>{rows.length}</strong><p className="muted" style={{margin:0}}>behaviours to confirm</p></div>
       {Object.keys(checks).length>0&&<>
-        <div className="surface" style={{padding:'10px 12px'}}><strong style={{fontSize:'20px',color:'#166534'}}>{passing.length}</strong><p className="muted" style={{margin:0}}>your code already meets</p></div>
-        <div className="surface" style={{padding:'10px 12px'}}><strong style={{fontSize:'20px',color:failing.length?'#991b1b':undefined}}>{failing.length}</strong><p className="muted" style={{margin:0}}>your code does not meet · look at these first</p></div>
+        <div className="surface" style={{padding:'10px 12px'}}><strong style={{fontSize:'20px',color:'var(--success)'}}>{passing.length}</strong><p className="muted" style={{margin:0}}>your code already meets</p></div>
+        <div className="surface" style={{padding:'10px 12px'}}><strong style={{fontSize:'20px',color:failing.length?'var(--danger)':undefined}}>{failing.length}</strong><p className="muted" style={{margin:0}}>your code does not meet · look at these first</p></div>
       </>}
     </div>
     {(repaired>0||dropped.length>0)&&<p className="field-help">Before showing this draft, Tracefold ran it against your code{repaired?` and repaired ${repaired} test(s) that crashed in their own code`:''}{dropped.length?`; ${dropped.length} test(s) could not be repaired and were removed`:''}.</p>}
@@ -47,10 +47,10 @@ export function BehaviourReview({suite,locked,onApply}:{suite:RepositorySuite;lo
       {shown.map(row=>{
         const d=decisions[row.id]||{kind:'keep',text:''}
         const status=row.preview?.status
-        return <li key={row.id} className="surface" style={{padding:'12px 14px',marginBottom:'8px',borderLeft:`4px solid ${status==='passed'?'#16a34a':status?'#dc2626':'var(--border)'}`,opacity:d.kind==='reject'?0.6:1}}>
+        return <li key={row.id} className="surface" style={{padding:'12px 14px',marginBottom:'8px',borderLeft:`4px solid ${status==='passed'?'var(--success)':status?'var(--danger)':'var(--border)'}`,opacity:d.kind==='reject'?0.6:1}}>
           <div style={{display:'flex',justifyContent:'space-between',gap:'12px',flexWrap:'wrap'}}>
             <p style={{margin:0,fontWeight:600,textDecoration:d.kind==='reject'?'line-through':undefined}}>{row.description}</p>
-            {status&&<span className="badge" style={{color:status==='passed'?'#166534':'#991b1b'}}>{status==='passed'?'Your code meets this':'Your code does not meet this'}</span>}
+            {status&&<span className="badge" style={{color:status==='passed'?'var(--success)':'var(--danger)'}}>{status==='passed'?'Your code meets this':'Your code does not meet this'}</span>}
           </div>
           <p className="muted" style={{margin:'2px 0 6px',fontSize:'12px',fontFamily:'monospace'}}>{row.name} · {row.file.split('/').at(-1)}</p>
           {status&&status!=='passed'&&row.preview?.summary&&<p style={{margin:'4px 0',fontSize:'13px'}}><span className="muted">Observed:</span> <code>{row.preview.summary}</code></p>}

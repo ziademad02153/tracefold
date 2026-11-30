@@ -1,9 +1,9 @@
 export type FailureVerdict={test:string;path?:string;verdict:'code_bug'|'wrong_expectation'|'unclear';confidence:'high'|'medium'|'low';explanation:string}
 
 const LABELS:Record<FailureVerdict['verdict'],{text:string;color:string;background:string}>={
-  code_bug:{text:'Likely a bug in your code',color:'#991b1b',background:'rgba(153,27,27,0.08)'},
-  wrong_expectation:{text:'Likely a wrong test expectation',color:'#92400e',background:'rgba(180,83,9,0.1)'},
-  unclear:{text:'Needs your judgement',color:'#334155',background:'rgba(100,116,139,0.12)'},
+  code_bug:{text:'Likely a bug in your code',color:'var(--danger)',background:'var(--danger-soft)'},
+  wrong_expectation:{text:'Likely a wrong test expectation',color:'var(--warning)',background:'var(--warning-soft)'},
+  unclear:{text:'Needs your judgement',color:'var(--muted)',background:'var(--neutral-soft)'},
 }
 
 /** AI assessment of one failing test. Advisory only: it is not execution evidence. */
