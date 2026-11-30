@@ -192,3 +192,4 @@ pre, .test-code { background: #0f1115; color: #e5e7eb; border-radius: var(--radi
 .depth-choice input[type="radio"] { flex: none !important; min-width: 0 !important; width: 16px !important; height: 16px; padding: 0 !important; box-shadow: none !important; }
 .depth-choice label { flex: 0 1 auto; margin: 0; font-weight: 400; }
 .behaviour-list input[type="radio"], .deletion-counts input[type="radio"] { flex: none !important; min-width: 0 !important; width: 16px !important; padding: 0 !important; }
+.depth-legend { width: 100%; font-size: 14px; font-weight: 650; color: var(--ink); margin-bottom: 6px; padding: 0; }

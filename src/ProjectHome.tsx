@@ -213,9 +213,9 @@ export function ProjectHome({repo}:{repo:string}){
       </div>}
       <div className="action-group" style={{display:'flex',flexWrap:'wrap',gap:'10px',alignItems:'center'}}>
         <fieldset className="depth-choice" disabled={!!actionBusy||!!job}>
-          <legend className="sr-only">How thorough</legend>
-          <label className={chosenDepth==='quick'?'selected':''}><input type="radio" name="depth" checked={chosenDepth==='quick'} onChange={()=>setDepth('quick')}/><strong>Quick</strong><span>about 1 minute per file</span></label>
-          <label className={chosenDepth==='thorough'?'selected':''}><input type="radio" name="depth" checked={chosenDepth==='thorough'} onChange={()=>setDepth('thorough')}/><strong>Thorough</strong><span>2–4 minutes per file, finds more problems</span></label>
+          <legend className="depth-legend">How deep should Tracefold check?</legend>
+          <label className={chosenDepth==='quick'?'selected':''}><input type="radio" name="depth" checked={chosenDepth==='quick'} onChange={()=>setDepth('quick')}/><strong>Quick</strong><span>~1 min per file · good for a first look</span></label>
+          <label className={chosenDepth==='thorough'?'selected':''}><input type="radio" name="depth" checked={chosenDepth==='thorough'} onChange={()=>setDepth('thorough')}/><strong>Thorough</strong><span>~2–4 min per file · also tests the parts a quick check misses</span></label>
         </fieldset>
         <button className={'button '+(drafts.length?'secondary':'primary-cta')} disabled={!!actionBusy||!!job} onClick={handleAutoPipeline}>
           {job?'Working…':profile?.environment?'Generate new tests':'Start: generate tests'}
