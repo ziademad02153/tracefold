@@ -1,3 +1,4 @@
+import {ErrorNotice} from './ErrorNotice'
 import {useEffect,useState} from 'react'
 import {api} from './api'
 import type {ExecutionActivity,ExecutionProfile} from './executionTypes'
@@ -162,9 +163,7 @@ export function ProjectHome({repo}:{repo:string}){
       <span>{actionMessage}</span>
       {prUrl&&<a className="button secondary" href={prUrl} target="_blank" rel="noreferrer" style={{fontWeight:700}}>Open PR on GitHub ↗</a>}
     </div>}
-    {actionError&&<div className="error" role="alert" style={{margin:'14px 0'}}>
-      <p style={{margin:0}}>{actionError}</p>
-    </div>}
+    <ErrorNotice message={actionError}/>
 
     {showGhPrompt&&!prUrl&&<div className="surface" style={{margin:'14px 0',padding:'14px',border:'1px solid var(--border)'}}>
       <label htmlFor="overview-gh-token" style={{display:'block',fontSize:'13px',fontWeight:600,marginBottom:'6px'}}>GitHub Personal Access Token (repo scope)</label>

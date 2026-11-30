@@ -1,3 +1,4 @@
+import {ErrorNotice} from './ErrorNotice'
 import {useEffect,useRef,useState} from 'react'
 import {api} from './api'
 import type {ExecutionProfile,GenerationCatalog,ProviderView,RepositorySuite} from './executionTypes'
@@ -110,12 +111,7 @@ export function RepositorySuiteFlow({profile,view,onProfile,focusSuiteId,disable
     {loading&&<p role="status">Loading source modules and saved suites…</p>}
     <JobProgress job={job}/>
     {!!loadErrors.length&&<div className="error" role="alert">{loadErrors.map(t=><p key={t}>{t}</p>)}<button className="button secondary" disabled={locked||loading} onClick={()=>void load()}>Retry loading tests</button></div>}
-    {error&&<div className="error recovery-box" role="alert">
-      <p><strong>The operation could not be completed.</strong> Nothing invalid was saved, and your selections and edits are preserved. The details below say what failed.</p>
-      <details style={{margin:'8px 0'}}>
-        <summary style={{cursor:'pointer',fontWeight:600}}>Technical details</summary>
-        <pre style={{whiteSpace:'pre-wrap',wordBreak:'break-word',fontSize:'13px',margin:'6px 0 0',padding:'8px',background:'rgba(0,0,0,0.05)',borderRadius:'4px'}}>{error}</pre>
-      </details>
+    {error&&<div><ErrorNotice message={error}/>
       <button type="button" className="button secondary" disabled={locked||loading||!selected.length||selected.length>max||intent.trim().length<10} onClick={()=>void submitGeneration()}>Retry generation</button>
     </div>}
     {busy&&<p className="progress" aria-live="polite">{busy}… The operation is saved on the server; returning to this environment reconnects to its state.</p>}

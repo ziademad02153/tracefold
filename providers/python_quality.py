@@ -161,7 +161,7 @@ TRIAGE_PROMPT = (
     '"wrong_expectation" if the requirement (or the code\'s evident design when none is found) allows what the code does, if the test performs '
     'steps the requirement does not describe, or if the test invents API or values. "unclear" if no requirement governs the sequence and intent is ambiguous. '
     'confidence: "high" only when a quoted requirement decides it unambiguously. '
-    'explanation: two or three plain-language sentences without code jargon for the person: what was checked, what happened, which side is '
+    'explanation: the final conclusion only (no working-out, no "wait", no self-corrections), two or three plain-language sentences without code jargon for the person: what was checked, what happened, which side is '
     'likely wrong and what to do next. Use the exact test names given. Return schema-valid JSON.')
 
 
@@ -231,6 +231,68 @@ def _assess(path, code, outcome, catalog_modules, policy, tracer):
     return preview, verdicts
 
 
+ISOLATION_NOTE = ('ORDER-DEPENDENT: this test passes when run alone but fails together with the other tests, so it relies '
+                  'on state left behind by earlier tests (shared module-level data, singletons, counters, files). Make it '
+                  'independent: reset or recreate the state at its start using the API, and never assume ids or counts '
+                  'produced by other tests. Original failure: ')
+
+
+def order_dependent(path, code, outcome, trial, exclude=(), limit=12):
+    """Failing tests that pass on their own depend on other tests' leftovers; treat them as test defects."""
+    found = {}
+    failing = [n for n, r in outcome['results'].items() if r['status'] in ('failed', 'error') and n not in exclude][:limit]
+    for name in failing:
+        try:
+            alone = trial([{'path': path, 'content': code}], select=[path + '::' + name])
+        except TypeError:  # a trial runner without selection support
+            return found
+        if alone['results'].get(name, {}).get('status') == 'passed':
+            found[name] = ISOLATION_NOTE + failure_summary(outcome['results'][name]['detail'])
+    return found
+
+
+def suite_check(files, records, trial):
+    """Run all draft files together. Tests that passed in their own file but fail alongside the others are victims of
+    state leaked by another file; find the leaking tests and remove them, so the approved suite is reliable as a whole."""
+    if len(files) < 2:
+        return files, {}
+    report('suite-check', 'Running all draft files together to check they do not interfere…')
+    expected = {(r['path'], n) for r in records for n, v in r.get('preview', {}).items() if v.get('status') == 'passed'}
+    def victims_of(outcome_files, select=None):
+        outcome = trial(outcome_files, select=select)
+        return {(p, n) for (p, n) in expected if p in {f['path'] for f in outcome_files}
+                and outcome['results'].get(n, {}).get('status') in ('failed', 'error')}
+    victims = victims_of(files)
+    if not victims:
+        return files, {'together': 'all passed tests still pass together'}
+    victim_paths = {p for p, _ in victims}
+    victim_files = [f for f in files if f['path'] in victim_paths]
+    removed = []
+    for candidate in [f for f in files if f['path'] not in victim_paths]:
+        if not victims_of([candidate] + victim_files):
+            continue
+        leaking = []
+        for name in test_names(candidate['content']):
+            # The candidate test on its own, followed by the victim files: does it break them?
+            select = [candidate['path'] + '::' + name] + [f['path'] for f in victim_files]
+            if victims_of([candidate] + victim_files, select=select):
+                leaking.append(name)
+        if leaking:
+            candidate['content'] = remove_tests(candidate['content'], set(leaking))
+            removed += [{'test': n, 'path': candidate['path']} for n in leaking]
+            for record in records:
+                if record['path'] == candidate['path']:
+                    record['dropped'] = record.get('dropped', []) + [{'test': n, 'reason': 'changes shared state (for example an active language or a mock left in place) and breaks other tests'} for n in leaking]
+                    record['preview'] = {k: v for k, v in record['preview'].items() if k not in leaking}
+    files = [f for f in files if test_names(f['content'])]
+    remaining = victims_of(files)
+    for record in records:
+        for path, name in remaining:
+            if record['path'] == path and name in record['preview']:
+                record['preview'][name].update({'status': 'failed', 'summary': 'Passes alone but fails when the whole suite runs (shared state).'})
+    return files, {'victims': len(victims), 'removed_leaky_tests': removed, 'still_interfering': sorted(f'{p}::{n}' for p, n in remaining)}
+
+
 def self_check(path, code, trial, repair, catalog_modules, policy, tracer=None, correct=None):
     """Run a generated file, repair tests that crash in their own code, drop what cannot be repaired,
     and explain the remaining disagreements. Returns (code, record) or raises ProviderError."""
@@ -241,6 +303,7 @@ def self_check(path, code, trial, repair, catalog_modules, policy, tracer=None, 
         outcome = trial([{'path': path, 'content': code}])
         broken = {name: result['detail'] for name, result in outcome['results'].items()
                   if test_side_failure(result['status'], result['detail'], path)}
+        broken.update(order_dependent(path, code, outcome, trial, exclude=set(broken)))
         if outcome['collection_error']:
             broken = {'__file__': outcome['collection_error']}
         if not broken:

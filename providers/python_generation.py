@@ -246,6 +246,9 @@ SYSTEM_PROMPT = (
     'never copy, redefine or mock the code under test. No skip/xfail, no network, no subprocesses, no environment access, no '
     'dependency installation. Use only installed packages, pytest and the standard library. Every test name is unique. '
     'If you are unsure what the correct behaviour is, test what the documentation states and do not invent rules. '
+    'Every test must pass or fail on its own, in any order: if the module keeps state (module-level collections, counters, '
+    'singletons, files) and offers a reset/clear function, call it at the start of every test, and never rely on ids or '
+    'counts created by other tests. '
     'Match documented return conventions exactly: if failures are reported by returning an error object, raising, or a falsy '
     'value, assert exactly that (e.g. `assert not result` or `isinstance(result, ErrorType)`), never `is False` unless documented. '
     'SCENARIOS: one per test, same names and order. Each description is a single plain-language sentence a non-programmer can '
@@ -253,6 +256,31 @@ SYSTEM_PROMPT = (
     'title is one concise sentence. Return schema-valid JSON.')
 
 GUI_TIP = ' For GUI code (PyQt/PySide/Tk), create widgets headless (QT_QPA_PLATFORM is already offscreen) and never start an event loop.'
+
+# Project kinds and how their behaviour is tested without servers, windows or real hardware.
+KIND_TIPS = {
+    'fastapi': ('FastAPI/Starlette', ('fastapi', 'starlette'),
+                ' API CODE: test endpoints in-process with `from fastapi.testclient import TestClient` (or starlette.testclient) '
+                'and `client = TestClient(app)` inside each test; assert status codes, JSON bodies and validation errors (422) '
+                'for missing/invalid fields; override dependencies via app.dependency_overrides when they reach databases or networks.'),
+    'flask': ('Flask', ('flask',),
+              ' API CODE: use `app.test_client()` inside each test (set app.config["TESTING"] = True); assert status codes and '
+              'response JSON/text, including 404/405 and invalid input.'),
+    'qt': ('Qt GUI', ('PyQt5', 'PyQt6', 'PySide2', 'PySide6'),
+           ' GUI CODE: use the `qtbot` fixture from pytest-qt as a test parameter: create the widget, `qtbot.addWidget(w)`, '
+           'simulate user actions with `qtbot.mouseClick(button, Qt.MouseButton.LeftButton)` / `qtbot.keyClicks(edit, text)`, '
+           'and assert visible state (labels, enabled buttons, emitted signals via qtbot.waitSignal). Never call app.exec(). '
+           'Mock hardware or device libraries with unittest.mock.patch so no real device is touched.'),
+    'async': ('async', ('async def',),
+              ' ASYNC CODE: mark coroutine tests with @pytest.mark.asyncio (pytest-asyncio is installed) or run them with asyncio.run.'),
+    'cli': ('command line', ('argparse', 'click', 'typer'),
+            ' CLI CODE: call the entry function with an argument list (or click.testing.CliRunner / typer.testing.CliRunner) and '
+            'assert exit codes and printed output via capsys; never spawn subprocesses.'),
+}
+
+
+def project_kinds(text):
+    return [key for key, (_, markers, _) in KIND_TIPS.items() if any(marker in text for marker in markers)]
 
 
 def _request_plan(messages,policy,start_time):
@@ -270,7 +298,11 @@ def _request_plan(messages,policy,start_time):
             if duplicates:
                 raise ValueError('Duplicate test function names: '+', '.join(duplicates))
             if names!=[case.name for case in plan.scenarios]:
-                raise ValueError('Scenario names must exactly match the test functions, in order.')
+                # A bookkeeping mismatch is not worth losing a whole file: rebuild the list from the real tests.
+                known={case.name:case.description for case in plan.scenarios}
+                plan=plan.model_copy(update={'scenarios':[Case(name=n,description=known.get(n) or 'Verifies '+n.removeprefix('test_').replace('_',' ')+'.') for n in names if n.startswith('test_')]})
+                if not plan.scenarios:
+                    raise ValueError('The file contains no test_ functions.')
             return plan,attempt+1
         except (ValueError,KeyError,TypeError,SyntaxError) as failure:
             if attempt==1:
@@ -284,8 +316,12 @@ def _request_plan(messages,policy,start_time):
 def _shard(snapshot,config,environment,request,policy,file_path,trial,modules,tracer=None):
     directory,context=context_for(snapshot,config,request)
     started=monotonic()
-    is_gui=any(token in json.dumps(context['sources'])[:400000] for token in ('PyQt','PySide','tkinter','QWidget'))
-    messages=[{'role':'system','content':SYSTEM_PROMPT+(GUI_TIP if is_gui else '')},
+    source_text=json.dumps(context['sources'])[:400000]
+    is_gui=any(token in source_text for token in ('PyQt','PySide','tkinter','QWidget'))
+    installed=' '.join(environment['manifest'].get('packages',[])).lower()
+    tips=''.join(KIND_TIPS[k][2] for k in project_kinds(source_text)
+                 if not (k=='qt' and 'pytest-qt' not in installed) and not (k=='async' and 'pytest-asyncio' not in installed))
+    messages=[{'role':'system','content':SYSTEM_PROMPT+(GUI_TIP if is_gui else '')+tips},
               {'role':'user','content':json.dumps({'intent':request['intent'],'context':context,
                   'installed_packages':environment['manifest'].get('packages',[])[:80],'python':environment['manifest'].get('python')})}]
     plan,attempts=_request_plan(messages,policy,started)
@@ -307,7 +343,78 @@ def _shard(snapshot,config,environment,request,policy,file_path,trial,modules,tr
     # Validate this file on its own so one module's problem never discards the other modules' tests.
     validate_proposal(snapshot,config,{'files':[{'path':file_path,'content':code}],'metadata':{'context':context,'test_directory':directory}},'check')
     scenarios=[{'name':name,'description':descriptions.get(name,'Verifies '+name.removeprefix('test_').replace('_',' ')+'.')} for name in _names(code)]
-    return {'path':file_path,'content':code},scenarios,context,directory,attempts,record,plan.title
+    files=[{'path':file_path,'content':code}];records=[record] if record else []
+    if trial is not None:
+        extra=_complete_coverage(snapshot,config,environment,policy,trial,modules,tracer,messages,request['selection'][0],
+                                 code,file_path.removesuffix('.py')+'_paths.py',context,directory)
+        if extra:
+            files.append(extra[0]);scenarios+=extra[1];records.append(extra[2])
+    return files,scenarios,context,directory,attempts,records,plan.title
+
+
+COVERAGE_INSTRUCTION = (
+    'The tests above never execute the numbered source lines listed below, so bugs there go unnoticed. Write ADDITIONAL tests, '
+    'in a new file, that reach each listed block through the public API (choose inputs that take that branch: special values '
+    'such as infinity, NaN, zero, negative, very large, boundaries exactly at a comparison, optional arguments, error paths) and '
+    'assert the result the documentation and code intent require. Do not repeat the existing tests and do not reuse their names. '
+    'Same file and scenario rules as before. Return schema-valid JSON.')
+
+
+def _missing_blocks(source,missing,limit=30):
+    """Group never-executed lines into readable blocks labelled with their enclosing function."""
+    lines=source.splitlines()
+    tree=ast.parse(source)
+    spans=[(n.lineno,n.end_lineno,n.name) for n in ast.walk(tree) if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef))]
+    blocks=[]
+    for number in sorted(missing):
+        if blocks and number-blocks[-1][-1]<=2:
+            blocks[-1].append(number)
+        else:
+            blocks.append([number])
+    result=[]
+    for block in blocks[:limit]:
+        owner=[s for s in spans if s[0]<=block[0]<=s[1]]
+        result.append({'function':owner[-1][2] if owner else '(module level)',
+                       'lines':{n:lines[n-1].rstrip()[:160] for n in range(block[0],block[-1]+1) if 0<n<=len(lines)}})
+    return result
+
+
+def _complete_coverage(snapshot,config,environment,policy,trial,modules,tracer,messages,module_path,code,edge_path,context,directory):
+    """One automatic round: tests aimed at lines the first draft never runs. Failure here never loses the main file."""
+    from execution_core.contracts import report
+    from .python_quality import finalize,remove_tests,self_check,REPAIR_INSTRUCTION
+    try:
+        outcome=trial([{'path':edge_path.replace('_paths.py','.py'),'content':code}])
+        files_cov=(outcome.get('coverage') or {}).get('files',{})
+        missing=files_cov.get(module_path,{}).get('lines_missing',[])
+        source=next((m['source'] for m in modules.values() if m['id']==module_path),None)
+        if not missing or source is None:
+            return None
+        blocks=_missing_blocks(source,missing)
+        report('coverage',f'{len(missing)} line(s) of {module_path.split("/")[-1]} never run; writing tests for those paths…')
+        follow=messages+[{'role':'assistant','content':json.dumps({'title':'existing tests','scenarios':[],'test_code':code})},
+                         {'role':'user','content':COVERAGE_INSTRUCTION+'\nNever-executed blocks:\n'+json.dumps(blocks)}]
+        plan,_=_request_plan(follow,policy,monotonic())
+        extra=plan.test_code
+        clashes=set(_names(extra))&set(_names(code))
+        if clashes:
+            extra=remove_tests(extra,clashes)
+        if not _names(extra):
+            return None
+        descriptions={case.name:case.description for case in plan.scenarios}
+        def repair(current,broken):
+            again=follow+[{'role':'assistant','content':json.dumps({'title':plan.title,'scenarios':[{'name':n,'description':descriptions.get(n,'')} for n in _names(current)],'test_code':current})},
+                          {'role':'user','content':REPAIR_INSTRUCTION+'\nBroken tests:\n'+json.dumps([{'test':n,'error':d[-2500:]} for n,d in broken.items()])}]
+            fixed,_=_request_plan(again,policy,monotonic())
+            descriptions.update({case.name:case.description for case in fixed.scenarios})
+            return fixed.test_code
+        extra,record=self_check(edge_path,extra,trial,repair,modules,policy,tracer,_spec_corrector(follow,plan,descriptions,policy))
+        extra=finalize(edge_path,extra,record)
+        validate_proposal(snapshot,config,{'files':[{'path':edge_path,'content':extra}],'metadata':{'context':context,'test_directory':directory}},'check')
+        record['purpose']='coverage completion: paths the first draft never ran'
+        return {'path':edge_path,'content':extra},[{'name':n,'description':descriptions.get(n,'Verifies '+n.removeprefix('test_').replace('_',' ')+'.')} for n in _names(extra)],record
+    except ProviderError:
+        return None
 
 
 def _spec_corrector(messages,plan,descriptions,policy):
@@ -344,22 +451,28 @@ def generate(snapshot,config,environment,request,key,policy,trial=None,tracer=No
             file_path=(directory+'/' if directory!='.' else '')+f'test_tracefold_{safe_name}_{key[:6]}.py'
         shard_request={'selection':[mod_id],'intent':request.get('intent'),'options':request.get('options',{})}
         try:
-            file,file_scenarios,context,_,_,record,title=_shard(snapshot,config,environment,shard_request,policy,file_path,trial,modules,tracer)
+            shard_files,file_scenarios,context,_,_,shard_records,title=_shard(snapshot,config,environment,shard_request,policy,file_path,trial,modules,tracer)
         except ProviderError as failure:
             if len(selection)==1:
                 raise
             skipped.append({'module':mod_id,'reason':str(failure)[:600]})
             continue
-        files.append(file);scenarios.extend(file_scenarios);selected.extend(context.get('selected',[]))
-        if record:
-            checks.append(record)
+        files.extend(shard_files);scenarios.extend(file_scenarios);selected.extend(context.get('selected',[]))
+        checks.extend(shard_records)
     if not files:
         raise ProviderError('No module produced a valid test file. '+'; '.join(f"{item['module']}: {item['reason'][:160]}" for item in skipped))
+    suite_result={}
+    if trial is not None:
+        from .python_quality import suite_check
+        files,suite_result=suite_check(files,checks,trial)
+        kept={(f['path'],n) for f in files for n in _names(f['content'])}
+        scenarios=[s for s in scenarios if any(s['name']==n for _,n in kept)]
+        checks=[c for c in checks if any(c['path']==f['path'] for f in files)]
     report('generate','Validating the draft suite…',len(selection),len(selection))
     metadata={'title':title if len(selection)==1 else f'Draft tests for {len(files)} modules',
               'scenarios':scenarios,'context':{'selected':selected,'scope':'One module per generation call with one-hop local imports'},
               'test_directory':directory,'component_root':config['component_root'],'model':model_settings.model('test_model'),
-              'skipped_modules':skipped,'self_check':checks,'seconds':round(monotonic()-start,2)}
+              'skipped_modules':skipped,'self_check':checks,'suite_check':suite_result,'seconds':round(monotonic()-start,2)}
     return validate_proposal(snapshot,config,{'files':files,'metadata':metadata},key)
 
 

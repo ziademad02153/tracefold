@@ -68,6 +68,15 @@ class PythonRepositoryProvider:
         if self.mode not in ('auto','docker','local'):
             raise ValueError('TRACEFOLD_EXECUTION_MODE must be auto, docker or local.')
 
+    def environment_usable(self,snapshot,config,environment):
+        if environment.get('target')!='local-python':
+            return True
+        try:
+            local_environment.check(snapshot,config,environment)
+        except ProviderError:
+            return False
+        return local_environment.usable(Path(environment['venv']))
+
     def _use_docker(self):
         if self.mode=='local':
             return False
@@ -108,13 +117,13 @@ class PythonRepositoryProvider:
             raise ProviderError('Rebuild the approved environment to enable pinned generated-suite execution.')
         from .python_generation import generate
         return generate(snapshot,config,environment,request,key,policy,
-                        trial=lambda files:self._trial(snapshot,config,environment,files,key,policy),
+                        trial=lambda files,select=None:self._trial(snapshot,config,environment,files,key,policy,select=select),
                         tracer=lambda files,failing:self._trace(snapshot,config,environment,files,failing,policy))
 
     def review_suite(self,snapshot,config,environment,suite,rejected,corrections,policy):
         from .python_generation import review
         return review(snapshot,config,environment,suite,rejected,corrections,policy,
-                      trial=lambda files:self._trial(snapshot,config,environment,files,suite['id'],policy),
+                      trial=lambda files,select=None:self._trial(snapshot,config,environment,files,suite['id'],policy,select=select),
                       tracer=lambda files,failing:self._trace(snapshot,config,environment,files,failing,policy))
 
     def triage(self,snapshot,config,environment,files,failures,policy):
@@ -184,15 +193,24 @@ class PythonRepositoryProvider:
             targets=[path for path in files_cov if not Path(path).name.startswith('test_') and (root/path).is_file()]
         plan=[]
         per_module=max(8,60//max(1,len(targets)))
+        unreached=[]
         for path in targets:
             source=(root/path).read_text(encoding='utf-8')
             executed=set(files_cov.get(path,{}).get('lines_executed',[]))
-            plan+=[(path,source,m) for m in mutants(source,executed,per_module)]
+            everywhere=mutants(source,set(range(1,len(source.splitlines())+1)),per_module)
+            plan+=[(path,source,m) for m in everywhere if m['line'] in executed]
+            # A bug on a line no test runs cannot be caught; counting it keeps the score honest.
+            unreached+=[(path,m) for m in everywhere if m['line'] not in executed]
         plan=plan[:60]
+        if not plan and not unreached:
+            raise ProviderError('No product code was found to mutate. Check that the tests import the project modules.')
         if not plan:
-            raise ProviderError('No executed product code was found to mutate. Check that the tests import the project modules.')
+            raise ProviderError('The tests do not run any of the selected product code. Check that the tests import the project modules.')
         quick=replace(policy,run_seconds=min(30,policy.run_seconds))
         survivors,caught=[],0
+        for path,mutant in unreached:
+            survivors.append({'path':path,'line':mutant['line'],'code':mutant['code'],'change':mutant['what']+' (no test runs this line)',
+                              'explanation':plain(mutant,path),'unreached':True})
         for index,(path,source,mutant) in enumerate(plan):
             report('strength',f'Planted bug {index+1} of {len(plan)}: {Path(path).name} line {mutant["line"]}…',index,len(plan))
             outcome=self._trial(snapshot,config,environment,suite['files'],suite['id'],quick,
@@ -204,16 +222,17 @@ class PythonRepositoryProvider:
                 survivors.append({'path':path,'line':mutant['line'],'code':mutant['code'],'change':mutant['what'],'explanation':plain(mutant,path)})
         missing={path:files_cov.get(path,{}).get('lines_missing',[])[:200] for path in targets if files_cov.get(path,{}).get('lines_missing')}
         totals=base.get('coverage') or {}
-        return {'caught':caught,'total':len(plan),'score':round(100*caught/len(plan)),'survivors':survivors,'missing_lines':missing,
+        total=len(plan)+len(unreached)
+        return {'caught':caught,'total':total,'score':round(100*caught/total),'survivors':survivors,'missing_lines':missing,'unreached':len(unreached),
                 'line_coverage':totals.get('percent_covered_display'),'modules':targets,'tests_used':sorted(passing)}
 
     def strengthen_suite(self,snapshot,config,environment,suite,strength,policy,key):
         from .python_generation import strengthen
         return strengthen(snapshot,config,environment,suite,strength,policy,key,
-                          trial=lambda files:self._trial(snapshot,config,environment,files,suite['id'],policy),
+                          trial=lambda files,select=None:self._trial(snapshot,config,environment,files,suite['id'],policy,select=select),
                           tracer=lambda files,failing:self._trace(snapshot,config,environment,files,failing,policy))
 
-    def _trial(self,snapshot,config,environment,files,key,policy,mutation=None):
+    def _trial(self,snapshot,config,environment,files,key,policy,mutation=None,select=None):
         """Run draft files against the source before review. Returns per-test results by name."""
         suite={'id':key,'files':files,'metadata':{'component_root':config['component_root']}}
         if environment.get('target')=='local-python':
@@ -224,6 +243,8 @@ class PythonRepositoryProvider:
                 (tmp_dir/'suite.json').write_text(json.dumps({'files':files}),encoding='utf-8')
                 if mutation:
                     (tmp_dir/'mutation.json').write_text(json.dumps(mutation),encoding='utf-8')
+                if select:
+                    (tmp_dir/'select.json').write_text(json.dumps(select),encoding='utf-8')
                 collected=self._local_phase(venv,tmp_dir,snapshot,'collect-generated',policy)
                 result=self._local_phase(venv,tmp_dir,snapshot,'run-generated',policy) if collected['exit_code']==0 and collected.get('collected') else collected
         else:
@@ -417,6 +438,19 @@ class PythonRepositoryProvider:
                 except (OSError,UnicodeError):
                     pass
         config['packages']=[] if has_pytest(declared) else ['pytest==8.3.5']
+        # Test helpers for the kind of project, so behaviour can be exercised without servers, windows or devices.
+        sources=''
+        for path in list(root.rglob('*.py'))[:400]:
+            if not any(part in {'.venv','venv','node_modules','.git'} for part in path.parts):
+                try:
+                    sources+=path.read_text(encoding='utf-8',errors='ignore')[:20000]
+                except OSError:
+                    pass
+        declared_text=' '.join(str(item) for item in declared).lower()+' '+' '.join(manifest.get('project',{}).get('dependencies',[])).lower()
+        helpers={'httpx':('fastapi' in sources or 'starlette' in sources) and 'httpx' not in declared_text,
+                 'pytest-qt':any(q in sources for q in ('PyQt5','PyQt6','PySide2','PySide6')) and 'pytest-qt' not in declared_text,
+                 'pytest-asyncio':'async def' in sources and 'pytest-asyncio' not in declared_text and 'anyio' not in declared_text}
+        config['packages']+=[name for name,needed in helpers.items() if needed]
         return config
 
     def validate(self,snapshot,config):

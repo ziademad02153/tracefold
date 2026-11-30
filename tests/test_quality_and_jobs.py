@@ -219,3 +219,36 @@ class FinalizeTests(unittest.TestCase):
         self.assertNotIn('test_nothing', record['preview'])
         with self.assertRaises(ProviderError):
             finalize('tests/test_x.py', 'def test_nothing():\n    pass\n', None)
+
+
+class IsolationTests(unittest.TestCase):
+    def test_test_that_passes_alone_is_treated_as_order_dependent(self):
+        from providers.python_quality import order_dependent
+        outcome = {'results': {'test_a': {'status': 'passed', 'detail': ''},
+                               'test_b': {'status': 'failed', 'detail': 'E assert 7 == 5\n\nt.py:3: AssertionError'},
+                               'test_c': {'status': 'failed', 'detail': 'E assert 1 == 2\n\nt.py:5: AssertionError'}}}
+        def trial(files, select=None):
+            name = select[0].split('::')[1]
+            return {'results': {name: {'status': 'passed' if name == 'test_b' else 'failed', 'detail': ''}}}
+        found = order_dependent('t.py', 'code', outcome, trial)
+        self.assertEqual(list(found), ['test_b'])  # test_c also fails alone: a genuine disagreement, left for the judge
+        self.assertIn('ORDER-DEPENDENT', found['test_b'])
+
+
+class SuiteCheckTests(unittest.TestCase):
+    def test_leaking_test_in_another_file_is_found_and_removed(self):
+        from providers.python_quality import suite_check
+        a = {'path': 'test_a.py', 'content': 'def test_activate():\n    assert True\n\ndef test_clean():\n    assert True\n'}
+        b = {'path': 'test_b.py', 'content': 'def test_number():\n    assert True\n'}
+        records = [{'path': 'test_a.py', 'preview': {'test_activate': {'status': 'passed'}, 'test_clean': {'status': 'passed'}}, 'dropped': []},
+                   {'path': 'test_b.py', 'preview': {'test_number': {'status': 'passed'}}, 'dropped': []}]
+        def trial(files, select=None):
+            ran = select or [f['path'] for f in files]
+            leak = any(x in ('test_a.py', 'test_a.py::test_activate') for x in ran) and 'def test_activate' in files[0]['content']
+            results = {'test_activate': {'status': 'passed'}, 'test_clean': {'status': 'passed'},
+                       'test_number': {'status': 'failed' if leak else 'passed'}}
+            return {'results': results, 'collection_error': None}
+        files, result = suite_check([a, b], records, trial)
+        self.assertEqual([r['test'] for r in result['removed_leaky_tests']], ['test_activate'])
+        self.assertNotIn('test_activate', files[0]['content'])
+        self.assertEqual(result['still_interfering'], [])

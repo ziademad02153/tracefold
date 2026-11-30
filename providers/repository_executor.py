@@ -138,7 +138,10 @@ if __name__ == '__main__':
     declared=json.loads(installed_plugins.read_text(encoding='utf-8')) if installed_plugins.is_file() else []
     for plugin in dict.fromkeys(list(config['plugins'])+declared):
         args += ['-p',plugin]
-    args += ['-q',*[file['path'] for file in suite['files']]] if generated else config['pytest_args']
+    selection_file=control_dir/'select.json'
+    selected_ids=json.loads(selection_file.read_text(encoding='utf-8')) if generated and selection_file.is_file() else None
+    # A selection runs single tests on their own (isolation check); otherwise the whole generated files.
+    args += ['-q',*(selected_ids or [file['path'] for file in suite['files']])] if generated else config['pytest_args']
     cov_json = control_dir / f'{mode}-cov.json'
     if mode.startswith('collect'):
         args += ['--collect-only','-q']

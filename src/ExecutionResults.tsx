@@ -1,3 +1,4 @@
+import {ErrorNotice} from './ErrorNotice'
 import {runJob,type Job} from './jobs'
 import {JobProgress} from './JobProgress'
 import {VerdictNote,type FailureVerdict} from './Verdict'
@@ -207,7 +208,7 @@ export function ExecutionResults({profile,runId}:{profile:ExecutionProfile;runId
           <button className="button" disabled={!!triageJob} onClick={()=>{setTriageError('');void runJob<{items:FailureVerdict[]}>('executions/profiles/'+profile.id+'/runs/'+run.id+'/triage',{},setTriageJob as (j:Job)=>void)
             .then(result=>setLocalTriage(v=>({...v,[run.id]:result}))).catch(e=>setTriageError(e instanceof Error?e.message:String(e))).finally(()=>setTriageJob(undefined))}}>Explain the failures</button></>}
         <JobProgress job={triageJob}/>
-        {triageError&&<p className="error" role="alert">{triageError}</p>}
+        <ErrorNotice message={triageError}/>
       </section>})()}
     <section className="surface"><div className="section-heading"><div><p className="eyebrow">Per-test evidence</p><h2>Test results</h2></div><label className="compact-label">Show cases<select aria-label="Filter test results" value={filter} onChange={e=>setFilter(e.target.value)}><option value="all">All cases ({run.tests.length})</option><option value="attention">Needs review ({attention.length})</option><option value="passed">Passed ({run.tests.length-attention.length})</option></select></label></div>
       <label htmlFor="case-search">Find a test</label><input id="case-search" type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search case name or file path"/><p className="field-help" role="status">Showing {visible.length} of {filtered.length} matching cases</p>

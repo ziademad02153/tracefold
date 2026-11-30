@@ -1,3 +1,4 @@
+import {ErrorNotice} from './ErrorNotice'
 import {useState} from 'react'
 import type {ExecutionProfile,RepositorySuite} from './executionTypes'
 import {JobProgress} from './JobProgress'
@@ -44,7 +45,7 @@ export function StrengthPanel({profile,suite,locked,onSuite}:{profile:ExecutionP
         <ul style={{margin:'8px 0',paddingLeft:'18px'}}>{strength.survivors.slice(0,25).map(s=><li key={s.path+s.line+s.change} style={{marginBottom:'4px'}}>{s.path.split('/').at(-1)} line {s.line}: {s.change} in <code>{s.code}</code></li>)}</ul></details>}
     </>}
     <JobProgress job={job}/>
-    {error&&<p className="error" role="alert">{error}</p>}
+    <ErrorNotice message={error}/>
     <div className="action-group">
       <button className={'button '+(strength?'secondary':'')} disabled={busy} onClick={()=>void measure()}>{strength?'Measure again':'Measure test strength'}</button>
       {strength&&(strength.survivors.length>0||missing>0)&&<button className="button" disabled={busy} onClick={()=>void strengthen()}>Write tests for these gaps</button>}

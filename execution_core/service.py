@@ -414,6 +414,12 @@ class ExecutionService:
 
     def auto_pipeline(self, profile_id, profile_hash):
         profile = self.get(profile_id)
+        if profile.get("environment") and hasattr(self._provider_for(profile), "environment_usable"):
+            source = self.snapshots(profile["repo"], profile["source"]["revision"])
+            if not self._provider_for(profile).environment_usable(source, profile["config"], profile["environment"]):
+                report("prepare", "The project environment was damaged or removed; rebuilding it…")
+                profile = self.prepare(profile_id, profile_hash)
+                profile_hash = profile["profile_hash"]
         if not profile.get("environment"):
             report("prepare", "Installing the project's dependencies into an isolated environment…")
             profile = self.prepare(profile_id, profile_hash)

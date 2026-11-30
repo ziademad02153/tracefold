@@ -1,3 +1,4 @@
+import {ErrorNotice} from './ErrorNotice'
 import {runJob,type Job} from './jobs'
 import {JobProgress} from './JobProgress'
 import {useEffect,useRef,useState} from 'react'
@@ -42,7 +43,7 @@ export function RepositoryExecution({repo,profileId,views,focusRunId,focusSuiteI
     {activeRepo&&<><div className="project-identity"><p className="eyebrow">{resultId?'Execution report':generating?'Generated tests':'Repository tests'}</p><h2><a href={'#project/'+encodeURIComponent(activeRepo)}>{activeRepo}</a></h2></div><ProjectNavigation repo={activeRepo} active={resultId?'runs':'tests'}/></>}
     {loading&&<p role="status">Loading execution workspace…</p>}
     {error&&<div className="error" role="alert" style={{display:'flex',justifyContent:'space-between',alignItems:'center',flexWrap:'wrap',gap:'10px'}}>
-      <p style={{margin:0}}>{error}</p>
+      <ErrorNotice message={error}/>
       <div style={{display:'flex',gap:'8px'}}>
         <button className="button secondary" disabled={loading} onClick={()=>setVersion(v=>v+1)}>Retry</button>
         {profileId&&<button className="button secondary" onClick={()=>void action('Unlocking environment',async()=>{
@@ -66,7 +67,7 @@ export function RepositoryExecution({repo,profileId,views,focusRunId,focusSuiteI
     </>}
     {profile&&<>
       <section className="environment-strip"><div><span className="eyebrow">Execution environment</span><h3>{profile.requested_ref||'Source '+profile.source.revision.slice(0,12)}</h3><p>{views[profile.provider_id]?.label||profile.provider_id} · {profile.source.revision.slice(0,12)} · Created {timeLabel(profile.created_at)}</p></div><StatusBadge status={profile.state}/>{latest&&<a className="button secondary" href={'#execution/'+profile.id+'/'+latest.id}>View latest result →</a>}<a className="button secondary" href={'#tests/'+encodeURIComponent(profile.repo)+'/copy/'+profile.id}>Change configuration →</a><a className="button secondary" href={'#tests/'+encodeURIComponent(profile.repo)+'/new'}>+ New configuration</a></section>
-      {profile.error&&<p className="error" role="alert">{profile.error}</p>}
+      {profile.error&&<ErrorNotice message={profile.error}/>}
       <JobProgress job={pipelineJob}/>
       {profile.state==='interrupted'&&<p className="notice">The last operation was interrupted. Earlier evidence is retained; retry preparation or execution.</p>}
       {!profile.environment&&!generating&&!resultId&&views[profile.provider_id]?.supportsGeneration&&<section className="surface auto-pipeline-card">

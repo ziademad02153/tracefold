@@ -86,9 +86,12 @@ def prepare(snapshot, config, policy, root):
     root = Path(root)
     venv = root / key
     marker = venv / 'tracefold-environment.json'
-    if marker.is_file():
+    if marker.is_file() and usable(venv):
         manifest = json.loads(marker.read_text(encoding='utf-8'))
         return _ready(snapshot, config, venv, manifest, 'Reused isolated environment ' + key + '.')
+    if venv.exists():
+        # Damaged (files removed by cleanup tools or antivirus, or an interrupted build): rebuild instead of failing.
+        shutil.rmtree(venv, ignore_errors=True)
     root.mkdir(parents=True, exist_ok=True)
     staging = root / ('.b' + uuid4().hex[:6])  # short: Windows paths inside site-packages get long
     log = []
@@ -167,6 +170,17 @@ def _ready(snapshot, config, venv, manifest, log):
             'venv': str(venv), 'source_hash': snapshot.content_hash, 'profile_inputs_hash': identity(config),
             'manifest': manifest, 'log': log,
             'dependency_mode': 'Isolated per-project virtual environment on this host (dependency isolation, not a security sandbox)'}
+
+
+def usable(venv):
+    """The interpreter exists and actually starts."""
+    python = venv_python(Path(venv))
+    if not python.is_file():
+        return False
+    try:
+        return subprocess.run([str(python), '-c', 'import pytest'], capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def check(snapshot, config, environment):

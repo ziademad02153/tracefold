@@ -98,3 +98,22 @@ class RecommendedSetupTests(unittest.TestCase):
             self.assertFalse(config['install_project'])
             self.assertEqual(config['requirements_files'], ['requirements.txt'])
             self.assertEqual(config['packages'], ['pytest==8.3.5'])
+
+
+@unittest.skipUnless(os.getenv('TRACEFOLD_NETWORK_TESTS') == '1' or pip_index_reachable(), 'Package index unreachable')
+class SelfHealingEnvironmentTests(unittest.TestCase):
+    def test_damaged_environment_is_rebuilt_not_fatal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'source'; source.mkdir()
+            (source / 'calc.py').write_text('def add(a, b):\n    return a + b\n')
+            snapshot = Snapshot('local/calc', 'local', source, 'h1', 1)
+            provider = PythonRepositoryProvider(environments_dir=root / 'envs', mode='local')
+            host = f'{sys.version_info.major}.{sys.version_info.minor}'
+            config = provider.validate(snapshot, {'runtime': host, 'install_project': False, 'pythonpath': ['.'], 'packages': ['pytest==8.3.5']})
+            environment = provider.prepare(snapshot, config, Policy())
+            local_environment.venv_python(Path(environment['venv'])).unlink()  # e.g. removed by a cleanup tool
+            self.assertFalse(provider.environment_usable(snapshot, config, environment))
+            rebuilt = provider.prepare(snapshot, config, Policy())
+            self.assertNotIn('Reused', rebuilt['log'])
+            self.assertTrue(provider.environment_usable(snapshot, config, rebuilt))
