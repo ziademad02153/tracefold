@@ -84,7 +84,7 @@ export function RepositorySuiteFlow({profile,view,onProfile,focusSuiteId,disable
   }
   const generationForm=<form onSubmit={e=>{e.preventDefault();if(!selected.length||selected.length>max)return;if(edited&&!window.confirm('Create another suite while these edits are unsaved? A local copy remains in this tab when storage is available.'))return;void submitGeneration()}}>
     <fieldset disabled={locked||loading||!catalog?.environment_ready}><legend>1. Select source modules</legend>
-      <p>Choose up to {max} modules. Tests import the real project code in an isolated sandbox.</p>
+      <p>Choose up to {max} modules. Tests use the project's real code and run in a separate environment.</p>
       {catalog?.targets.length?<>
         <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:'8px',marginBottom:'6px'}}>
           <label htmlFor="module-search" style={{margin:0}}>Find a source module</label>

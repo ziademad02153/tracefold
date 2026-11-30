@@ -13,7 +13,7 @@ export type ProjectSummary={repo:string;suite_count:number;test_count:number;run
 
 export function ProjectNavigation({repo,active}:{repo:string;active:'overview'|'tests'|'runs'|'ai-review'}){
   const encoded=encodeURIComponent(repo)
-  return <div className="project-toolbar"><nav className="project-tabs" aria-label="Project navigation">{[['overview','Workspace Dashboard','project'],['runs','Execution History','runs'],['ai-review','PR Code Review','ai-review']].map(([key,label,route])=><a key={key} href={'#'+route+'/'+encoded} aria-current={active===key?'page':undefined}>{label}</a>)}</nav><ProjectActions repo={repo}/></div>
+  return <div className="project-toolbar"><nav className="project-tabs" aria-label="Project navigation">{[['overview','Overview','project'],['runs','Run history','runs'],['ai-review','Pull request review','ai-review']].map(([key,label,route])=><a key={key} href={'#'+route+'/'+encoded} aria-current={active===key?'page':undefined}>{label}</a>)}</nav><ProjectActions repo={repo}/></div>
 }
 
 type ModuleTarget={id:string;label:string;description:string}
@@ -149,8 +149,8 @@ export function ProjectHome({repo}:{repo:string}){
 
   return <div className="project-home">
     <div className="project-identity">
-      <span className="eyebrow">Repository Workspace</span>
-      <h2>{repo}</h2>
+      <span className="eyebrow">{repo.startsWith('local/')?'Folder on this computer':'GitHub repository'}</span>
+      <h2>{repo.replace(/^local\//,'')}</h2>
       <p>Python · pytest</p>
     </div>
     
@@ -177,7 +177,7 @@ export function ProjectHome({repo}:{repo:string}){
 
     <section className="project-metrics" style={{display:'grid',gridTemplateColumns:'repeat(4, 1fr)',gap:'12px',margin:'18px 0'}}>
       <article className="surface" style={{padding:'14px',borderRadius:'8px',border:'1px solid var(--border)',textAlign:'center'}}>
-        <p style={{margin:0,fontSize:'12px',color:'var(--muted)',textTransform:'uppercase',letterSpacing:'0.5px'}}>Test Health</p>
+        <p style={{margin:0,fontSize:'12px',color:'var(--muted)',textTransform:'uppercase',letterSpacing:'0.5px'}}>Latest run</p>
         <strong style={{fontSize:'24px',display:'block',marginTop:'4px',color:hasFailures?'#991b1b':'#166534'}}>
           {latestRun?`${passRate}% passed`:'No runs yet'}
         </strong>
@@ -192,27 +192,27 @@ export function ProjectHome({repo}:{repo:string}){
           {totalVerified}
         </strong>
         <span style={{fontSize:'12px',color:'var(--muted)'}}>
-          {latestRun?.suite_id?'Approved suite cases':'Baseline cases'}
+          {latestRun?.suite_id?'approved tests':'project’s own tests'}
         </span>
       </article>
 
       <article className="surface" style={{padding:'14px',borderRadius:'8px',border:'1px solid var(--border)',textAlign:'center'}}>
-        <p style={{margin:0,fontSize:'12px',color:'var(--muted)',textTransform:'uppercase',letterSpacing:'0.5px'}}>Line coverage</p>
+        <p style={{margin:0,fontSize:'12px',color:'var(--muted)',textTransform:'uppercase',letterSpacing:'0.5px'}}>Code the tests reach</p>
         <strong style={{fontSize:'24px',display:'block',marginTop:'4px'}}>
           {latestRun?.coverage?latestRun.coverage.percent_covered_display+'%':'—'}
         </strong>
         <span style={{fontSize:'12px',color:'var(--muted)'}}>
-          {latestRun?.coverage?`${latestRun.coverage.covered_lines}/${latestRun.coverage.num_statements} statements · latest run`:`${targets.length} eligible modules`}
+          {latestRun?.coverage?`${latestRun.coverage.covered_lines}/${latestRun.coverage.num_statements} lines of code`:`${targets.length} eligible modules`}
         </span>
       </article>
 
       <article className="surface" style={{padding:'14px',borderRadius:'8px',border:'1px solid var(--border)',textAlign:'center'}}>
-        <p style={{margin:0,fontSize:'12px',color:'var(--muted)',textTransform:'uppercase',letterSpacing:'0.5px'}}>Runtime Engine</p>
+        <p style={{margin:0,fontSize:'12px',color:'var(--muted)',textTransform:'uppercase',letterSpacing:'0.5px'}}>Where tests run</p>
         <strong style={{fontSize:'22px',display:'block',marginTop:'4px',color:'#166534'}}>
-          {!profile?.environment?'Not prepared':profile.environment.target==='docker-linux'?'Docker container':'Isolated virtualenv'}
+          {!profile?.environment?'Not set up yet':profile.environment.target==='docker-linux'?'Sealed container':'Separate environment'}
         </strong>
         <span style={{fontSize:'12px',color:'var(--muted)'}}>
-          {!profile?.environment?'Prepared on first run':profile.environment.target==='docker-linux'?'Sandboxed, no network':'Dependencies isolated · not a security sandbox'}
+          {!profile?.environment?'Created automatically on the first run':profile.environment.target==='docker-linux'?'Fully isolated from this computer':'On this computer; your own Python setup is not changed'}
         </span>
       </article>
     </section>
@@ -330,7 +330,7 @@ export function ProjectHome({repo}:{repo:string}){
               <h2 style={{margin:0}}>Latest run · {allTests.length} test cases</h2>
               {latestRun.coverage && (
                 <span className="badge" style={{background:'rgba(22,101,52,0.12)',color:'#166534',fontWeight:700,fontSize:'12px',padding:'3px 8px',borderRadius:'4px'}}>
-                  {latestRun.coverage.percent_covered_display}% Code Coverage ({latestRun.coverage.covered_lines}/{latestRun.coverage.num_statements} Lines)
+                  {latestRun.coverage.percent_covered_display}% of code reached ({latestRun.coverage.covered_lines}/{latestRun.coverage.num_statements} lines)
                 </span>
               )}
             </div>
@@ -376,7 +376,7 @@ export function ProjectHome({repo}:{repo:string}){
                 const cov = latestRun.coverage?.files?.[modName] || Object.entries(latestRun.coverage?.files || {}).find(([k]) => k.includes(modName))?.[1]
                 if (!cov) return null
                 return <span style={{fontSize:'11px',fontWeight:600,color:'var(--muted)',display:'block',marginTop:'3px'}}>
-                  Coverage: {cov.percent_covered.toFixed(0)}% ({cov.covered_lines}/{cov.num_statements} lines)
+                  Code reached: {cov.percent_covered.toFixed(0)}% ({cov.covered_lines}/{cov.num_statements} lines)
                 </span>
               })()}
             </div>

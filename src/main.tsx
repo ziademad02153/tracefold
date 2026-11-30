@@ -1,3 +1,4 @@
+import {ServerStatus} from './ServerStatus'
 import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './style.css'
@@ -175,13 +176,13 @@ function App() {
 
   return <>
     <a className="skip-link" href="#main-content" onClick={event => { event.preventDefault(); document.getElementById("main-content")?.focus() }}>Skip to content</a>
-    <header><a className="brand" href="#projects"><span className="mark" aria-hidden="true"><svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M4 5h15l-5 5H9v4h5l-5 5H4z" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round"/><circle cx="18" cy="17" r="2" fill="currentColor"/></svg></span>Tracefold</a><nav aria-label="Main navigation"><a href="#projects" aria-current={page === "projects" ? "page" : undefined}>Projects</a><a href="#connect" aria-current={page === "connect" ? "page" : undefined}>Add project</a></nav><span className="workspace">Local AI workspace</span></header>
+    <header><a className="brand" href="#projects"><span className="mark" aria-hidden="true"><svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M4 5h15l-5 5H9v4h5l-5 5H4z" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round"/><circle cx="18" cy="17" r="2" fill="currentColor"/></svg></span>Tracefold</a><nav aria-label="Main navigation"><a href="#projects" aria-current={page === "projects" ? "page" : undefined}>Projects</a><a href="#connect" aria-current={page === "connect" ? "page" : undefined}>Add project</a></nav><ServerStatus/></header>
     <main id="main-content" tabIndex={-1}>
       <p className="eyebrow"><a href="#projects">Workspace</a> / {title}</p>
       <div className="row hero"><h1 tabIndex={-1} ref={heading}>{invalidRoute ? "Page not found" : title}</h1>{(page === '' || page === 'projects') && <a className="button" href="#connect">Add project →</a>}</div>
       {!invalidRoute && (page==='ai-review'||page==='history') && <ProjectNavigation repo={project} active="ai-review"/>}
       {invalidRoute && <p className="error">This page address is invalid. <a href="#projects">Return to repositories</a>.</p>}
-      {!invalidRoute && (page==='projects'||page==='connect') && <div className="workspace-intro"><p className="page-help">{page==='projects'?"Universal autonomous testing platform. Scan source code, synthesize verified tests, and execute locally or in isolated containers.":"Connect your repository to start an autonomous testing workspace."}</p></div>}
+      {!invalidRoute && (page==='projects'||page==='connect') && <div className="workspace-intro"><p className="page-help">{page==='projects'?"Your projects. Open one to generate tests, review them in plain language and see what fails and why.":"Add a project folder from this computer or a public GitHub repository."}</p></div>}
       {pending && <p role="status">Working… Your repository or report is being prepared.</p>}
       {error && <p className="error" role="alert">{error}</p>}
       {error&&['projects','report','history','ai-review'].includes(page)&&<button className="button secondary" disabled={loading||pending||reviewing} onClick={()=>setRefreshVersion(v=>v+1)}>Retry loading page</button>}
@@ -206,11 +207,11 @@ function App() {
 
         {connectMode === 'local' ? <>
           <h2>Import a local project directory</h2>
-          <p>Provide the path to any local Python folder on your computer (e.g. <code>E:\Projects\MyApp</code>, <code>C:\Users\...\app</code>, or <code>./my_app</code>). Tracefold will scan your source modules, synthesize comprehensive multi-layer test suites, and execute them in your local Python environment.</p>
+          <p>Paste the path of a Python project folder on this computer (e.g. <code>E:\Projects\MyApp</code>, <code>C:\Users\...\app</code>, or <code>./my_app</code>). Tracefold reads the code, writes draft tests for you to review, and runs them in a separate environment so your own setup is not changed.</p>
           <label htmlFor="repo-url">Local folder path</label>
           <div className="row">
             <input id="repo-url" disabled={pending} required placeholder="E:\Projects\MyApp or ./path" value={repoInput} onChange={event => setRepoInput(event.target.value)} />
-            <button className="button" disabled={pending||!repoInput.trim()}>{pending ? 'Importing…' : 'Import local workspace'}</button>
+            <button className="button" disabled={pending||!repoInput.trim()}>{pending ? 'Importing…' : 'Add project'}</button>
             <a href="#projects">Cancel</a>
           </div>
         </> : <>
@@ -227,10 +228,10 @@ function App() {
       {!invalidRoute && page==='generated'&&<ProjectGeneratedTests key={hash} repo={project} views={providerViews}/>}
       {!invalidRoute && (page === 'testing' || page === 'test-session') && <Workbench key={hash} repo={page === 'testing' ? project : undefined} sessionId={page === 'test-session' ? id : undefined} focusRunId={focusRunId}/>}
       {!invalidRoute && (page==='tests'||page==='execution') && <RepositoryExecution key={hash} repo={page==='tests'?project:undefined} profileId={page==='execution'?id:undefined} views={providerViews} focusRunId={focusRunId} focusSuiteId={focusSuiteId} templateId={page==='tests'&&focusRunId==='copy'?focusSuiteId:undefined}/>}
-      {page==='projects'&&<div className="surface management-search"><label htmlFor="project-search">Find a project</label><div className="row"><input id="project-search" type="search" value={projectSearch} onChange={e=>setProjectSearch(e.target.value)} placeholder="Repository name"/>{projectSearch&&<button className="button secondary" onClick={()=>setProjectSearch('')}>Clear project search</button>}<button className="button secondary" disabled={loading||pending} onClick={()=>setRefreshVersion(v=>v+1)}>Refresh projects</button></div>{!loading&&!error&&repos.length>0&&!repos.some(r=>r.name.toLowerCase().includes(projectSearch.toLowerCase()))&&<p>No projects match this search. Clear the search to show your connected projects.</p>}</div>}
+      {page==='projects'&&<div className="surface management-search"><label htmlFor="project-search">Find a project</label><div className="row"><input id="project-search" type="search" value={projectSearch} onChange={e=>setProjectSearch(e.target.value)} placeholder="Project name"/>{projectSearch&&<button className="button secondary" onClick={()=>setProjectSearch('')}>Clear project search</button>}<button className="button secondary" disabled={loading||pending} onClick={()=>setRefreshVersion(v=>v+1)}>Refresh projects</button></div>{!loading&&!error&&repos.length>0&&!repos.some(r=>r.name.toLowerCase().includes(projectSearch.toLowerCase()))&&<p>No projects match this search. Clear the search to show your connected projects.</p>}</div>}
       {page==='projects'&&repos.filter(repo=>repo.name.toLowerCase().includes(projectSearch.toLowerCase())).map(repo => {
         const repoActivity=executionActivity?.find(item=>item.repo===repo.name)
-        return <article className="surface project-card" key={repo.name}><div><p className="eyebrow">Repository workspace</p><h2>{repo.name}</h2><p>{repo.description||'Connected public GitHub repository'}</p>{executionActivity?<p className="project-card-meta">{repoActivity?.suite_count??0} repository suites · {repoActivity?.run_count??0} test runs</p>:<p className="notice">Repository activity is unavailable. Refresh projects to retry.</p>}</div><div className="project-card-actions">{repoActivity?.latest_run?<StatusBadge status={repoActivity.latest_run.status}/>:<span className="badge">{executionActivity?'No repository run yet':'Activity unavailable'}</span>}<a className="button secondary" href={projectLink(repo.name)}>Open project →</a><ProjectActions repo={repo.name}/></div></article>
+        return <article className="surface project-card" key={repo.name}><div><p className="eyebrow">{repo.name.startsWith('local/')?'Folder on this computer':'GitHub repository'}</p><h2>{repo.name.replace(/^local\//,'')}</h2>{executionActivity?<p className="project-card-meta">{repoActivity?.suite_count?`${repoActivity.suite_count} test set${repoActivity.suite_count>1?'s':''}`:'No tests yet'} · {repoActivity?.run_count?`${repoActivity.run_count} run${repoActivity.run_count>1?'s':''}`:'not run yet'}</p>:<p className="notice">Repository activity is unavailable. Refresh projects to retry.</p>}</div><div className="project-card-actions">{repoActivity?.latest_run?<StatusBadge status={repoActivity.latest_run.status}/>:<span className="badge">{executionActivity?'Not tested yet':'Activity unavailable'}</span>}<a className="button secondary" href={projectLink(repo.name)}>Open project →</a><ProjectActions repo={repo.name}/></div></article>
       })}
       {!invalidRoute && page==='project' && <ProjectHome key={project} repo={project}/>}
       {!invalidRoute && page==='runs' && <ProjectRuns key={project} repo={project}/>}
