@@ -40,7 +40,7 @@ export function RepositoryExecution({repo,profileId,views,focusRunId,focusSuiteI
   const generating=!!profileId&&focusRunId==='generate',resultId=profileId&&focusRunId&&!generating?focusRunId:undefined
   const latest=profile?.runs.at(-1),progress=busy||childBusy||(['preparing','running','generating'].includes(profile?.state||'')?'Operation in progress':'')
   return <div className="repository-execution">
-    {activeRepo&&<><div className="project-identity"><p className="eyebrow">{resultId?'Run results':generating?'Review tests':'Test setup'}</p><h2><a href={'#project/'+encodeURIComponent(activeRepo)}>{activeRepo.replace(/^local\//,'')}</a></h2></div><ProjectNavigation repo={activeRepo} active={resultId?'runs':'tests'}/></>}
+    {activeRepo&&<><ProjectNavigation repo={activeRepo} active={resultId?'runs':'tests'}/></>}
     {loading&&<p role="status">Loading execution workspace…</p>}
     {error&&<div className="error" role="alert" style={{display:'flex',justifyContent:'space-between',alignItems:'center',flexWrap:'wrap',gap:'10px'}}>
       <ErrorNotice message={error}/>

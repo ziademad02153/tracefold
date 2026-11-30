@@ -32,7 +32,7 @@ export function ProjectRuns({repo}:{repo:string}){
     }
     void load();return()=>{active=false}
   },[repo,version])
-  return <div><h2 className="section">{repo.replace(/^local\//,'')}</h2><ProjectNavigation repo={repo} active="runs"/>
+  return <div><ProjectNavigation repo={repo} active="runs"/>
     <p className="page-help">Every time tests run, the result is saved here. Open one to see what passed, what failed and why.</p>
     {loading&&<p role="status">Loading saved runs…</p>}{errors.map(message=><p className="error" role="alert" key={message}>{message}</p>)}{!!errors.length&&<button className="button secondary" disabled={loading} onClick={()=>setVersion(v=>v+1)}>Retry saved runs</button>}
     {!loading&&!rows.length&&!errors.length&&<section className="surface"><h2>No runs yet</h2><p>Generate and approve tests on the project page, then run them.</p><a className="button primary-cta" href={'#project/'+encodeURIComponent(repo)}>Go to the project →</a></section>}

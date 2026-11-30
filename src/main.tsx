@@ -173,6 +173,8 @@ function App() {
   }
 
   const projectLink = (repo:string) => '#project/' + encodeURIComponent(repo)
+  // Project pages carry their own header (name, actions, tabs); the generic page title is kept only for screen readers.
+  const projectPage = !invalidRoute && ['project','runs','execution','tests','generated','ai-review','history','test-session','report'].includes(page)
   const title = (page === 'tests'||page === 'generated') ? 'Tests' : page === 'execution' ? (focusRunId==='generate'?'Review tests':focusRunId?'Run results':'Test setup') : page === 'testing' ? 'Focused file testing' : page === 'test-session' ? 'Test suite and evidence' : page === 'connect' ? 'Add a project' :
     page === 'history' ? 'Saved code reviews' : page === 'ai-review' ? 'Pull request review' : page === 'project' ? 'Project' : page === 'runs' ? 'Run history' : page === 'report' ? 'AI review report' : 'Projects'
 
@@ -180,8 +182,8 @@ function App() {
     <a className="skip-link" href="#main-content" onClick={event => { event.preventDefault(); document.getElementById("main-content")?.focus() }}>Skip to content</a>
     <header><a className="brand" href="#projects"><span className="mark" aria-hidden="true"><svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M4 5h15l-5 5H9v4h5l-5 5H4z" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round"/><circle cx="18" cy="17" r="2" fill="currentColor"/></svg></span>Tracefold</a><nav aria-label="Main navigation"><a href="#projects" aria-current={page === "projects" ? "page" : undefined}>Projects</a><a href="#connect" aria-current={page === "connect" ? "page" : undefined}>Add project</a></nav><ServerStatus/></header>
     <main id="main-content" tabIndex={-1}>
-      <p className="eyebrow"><a href="#projects">Projects</a> / {title}</p>
-      <div className="row hero"><h1 tabIndex={-1} ref={heading}>{invalidRoute ? "Page not found" : title}</h1>{(page === '' || page === 'projects') && <a className="button" href="#connect">Add project →</a>}</div>
+      {!projectPage&&<p className="eyebrow"><a href="#projects">Projects</a> / {title}</p>}
+      <div className="row hero" style={projectPage?{position:'absolute',width:1,height:1,overflow:'hidden',clip:'rect(0 0 0 0)'}:undefined}><h1 tabIndex={-1} ref={heading}>{invalidRoute ? "Page not found" : title}</h1>{(page === '' || page === 'projects') && <a className="button" href="#connect">Add project →</a>}</div>
       {!invalidRoute && (page==='ai-review'||page==='history') && <ProjectNavigation repo={project} active="ai-review"/>}
       {invalidRoute && <p className="error">This page address is invalid. <a href="#projects">Return to repositories</a>.</p>}
       {!invalidRoute && (page==='projects'||page==='connect') && <div className="workspace-intro"><p className="page-help">{page==='projects'?"Your projects. Open one to generate tests, review them in plain language and see what fails and why.":"Add a project folder from this computer or a public GitHub repository."}</p></div>}

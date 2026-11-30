@@ -258,3 +258,26 @@ class RestartRecoveryTests(unittest.TestCase):
             self.assertEqual(restored['state'],'draft')
             self.assertIn('interrupted by a restart',restored['error'])
             engine.dispose()
+
+
+class ReuseUnchangedModuleTests(unittest.TestCase):
+    def test_unchanged_module_reuses_earlier_tests_without_model_calls(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);(root/'src/app').mkdir(parents=True);(root/'tests').mkdir()
+            source='def price(x): return x * 2\n'
+            (root/'src/app/pricing.py').write_text(source)
+            snapshot=Snapshot('o/r','a'*40,root,'h',1);config={'component_root':'.'}
+            env={'manifest':{'packages':['pytest'],'python':'3.11','suite_execution_version':1}}
+            code='from app.pricing import price\ndef test_double(): assert price(2) == 4\n'
+            earlier={'module':'src/app/pricing.py','sha':hashlib.sha256(source.encode()).hexdigest(),
+                     'files':[{'path':'tests/test_tracefold_old.py','content':code}],'scenarios':[{'name':'test_double','description':'doubles'}],
+                     'checks':[],'selected':[{'path':'src/app/pricing.py','module':'app.pricing','public_symbols':['price']}]}
+            req={'selection':['src/app/pricing.py'],'intent':'x','options':{'test_directory':'tests'},'reuse':{earlier['module']+'@'+earlier['sha']:earlier}}
+            with patch('providers.python_quality.build_opener',side_effect=AssertionError('model must not be called')):
+                proposal=generate(snapshot,config,env,req,'k3',Policy())
+            self.assertEqual(proposal['files'][0]['path'],'tests/test_tracefold_old.py')
+            self.assertEqual(proposal['metadata']['reused_modules'],1)
+            (root/'src/app/pricing.py').write_text('def price(x): return x * 3\n')  # changed: reuse must not apply
+            with patch('providers.python_quality.build_opener',side_effect=OSError('model called')):
+                with self.assertRaises(ProviderError):
+                    generate(snapshot,config,env,req,'k4',Policy())

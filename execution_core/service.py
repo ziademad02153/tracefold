@@ -96,7 +96,7 @@ class ExecutionService:
     def _suite_definition(self, proposal):
         return {key:proposal[key] for key in ['contract_version','provider_id','provider_version','origin_profile_id','origin_source','request','files','metadata']}
 
-    def generate_suite(self, profile_id, profile_hash, request):
+    def generate_suite(self, profile_id, profile_hash, request, reuse=None):
         profile=self.get(profile_id)
         provider=self._provider_for(profile)
         if 'generate-suites' not in provider.capabilities or not profile.get('environment'):
@@ -109,7 +109,8 @@ class ExecutionService:
             source=self.snapshots(profile['repo'],profile['source']['revision'])
             if source.public()!=profile['source']:
                 raise ProviderError('Source identity changed.')
-            proposal=checked_payload(provider.generate_suite(source,profile['config'],profile['environment'],request,suite_id,self._policy_for(profile)),self.policy.output_bytes)
+            # Reuse data is passed alongside the request but never stored in it (it is large and derived).
+            proposal=checked_payload(provider.generate_suite(source,profile['config'],profile['environment'],{**request,'reuse':reuse or {}},suite_id,self._policy_for(profile)),self.policy.output_bytes)
             proposal=checked_payload(provider.validate_suite(source,profile['config'],proposal,suite_id),self.policy.output_bytes)
             payload={**proposal,'contract_version':1,'provider_id':profile['provider_id'],'provider_version':profile['provider_version'],
                      'origin_profile_id':profile_id,'origin_source':profile['source'],'origin_environment_id':profile['environment']['id'],
@@ -412,7 +413,15 @@ class ExecutionService:
             connection.execute(update(self.profiles).where(self.profiles.c.id == profile_id, self.profiles.c.token == token).values(state="ready"))
         return self.get(profile_id)
 
-    def auto_pipeline(self, profile_id, profile_hash):
+    def _reusable(self, repo):
+        """Per-module results from earlier drafts and approved sets, newest first, keyed by module and source hash."""
+        reuse = {}
+        for suite in sorted(self.list_suites(repo), key=lambda s: s.get('created_at', ''), reverse=True):
+            for item in suite.get('metadata', {}).get('module_results', []) or []:
+                reuse.setdefault(item['module'] + '@' + item['sha'], item)
+        return reuse
+
+    def auto_pipeline(self, profile_id, profile_hash, depth='thorough'):
         profile = self.get(profile_id)
         if profile.get("environment") and hasattr(self._provider_for(profile), "environment_usable"):
             source = self.snapshots(profile["repo"], profile["source"]["revision"])
@@ -441,8 +450,9 @@ class ExecutionService:
         suite = self.generate_suite(profile_id, profile_hash, {
             "selection": selection,
             "intent": intent,
+            "depth": depth if depth in ("quick", "thorough") else "thorough",
             "options": {"test_directory": default_dir}
-        })
+        }, reuse=self._reusable(profile["repo"]))
         # Generated assertions are a draft until an engineer reviews and approves
         # their exact hash. The pipeline never approves its own output.
         return {**self.get(profile_id), "draft_suite_id": suite["id"]}

@@ -24,6 +24,10 @@ class ApproveProfile(BaseModel):
     profile_hash: str
 
 
+class PipelineRequest(ApproveProfile):
+    depth: str = Field(default='thorough', pattern='^(quick|thorough)$')
+
+
 class RunProfile(ApproveProfile):
     suite_id: str|None = None
     suite_hash: str|None = None
@@ -210,9 +214,9 @@ def create_execution_router(service, connected, jobs=None):
         return perform(lambda:service.run(key,request.profile_hash,request.suite_id,request.suite_hash))
 
     @router.post('/profiles/{key}/auto-pipeline',status_code=202)
-    def auto_pipeline(key:str,request:ApproveProfile):
+    def auto_pipeline(key:str,request:PipelineRequest):
         item=profile(key)
-        return jobs.submit('pipeline',key,item['repo'],lambda:service.auto_pipeline(key,request.profile_hash),'Generating tests')
+        return jobs.submit('pipeline',key,item['repo'],lambda:service.auto_pipeline(key,request.profile_hash,request.depth),'Generating tests')
 
     @router.post('/profiles/{key}/unlock')
     def unlock(key:str):

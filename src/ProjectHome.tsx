@@ -13,7 +13,17 @@ export type ProjectSummary={repo:string;suite_count:number;test_count:number;run
 
 export function ProjectNavigation({repo,active}:{repo:string;active:'overview'|'tests'|'runs'|'ai-review'}){
   const encoded=encodeURIComponent(repo)
-  return <div className="project-toolbar"><nav className="project-tabs" aria-label="Project navigation">{[['overview','Overview','project'],['runs','Run history','runs'],['ai-review','Pull request review','ai-review']].map(([key,label,route])=><a key={key} href={'#'+route+'/'+encoded} aria-current={active===key?'page':undefined}>{label}</a>)}</nav><ProjectActions repo={repo}/></div>
+  const local=repo.startsWith('local/')
+  const name=local?repo.slice(6):repo.split('/').pop()||repo
+  return <div className="project-header">
+    <p className="eyebrow breadcrumb"><a href="#projects">Projects</a> / {name}</p>
+    <div className="project-title-row">
+      <div><h1 className="project-title">{name}</h1>
+        <p className="project-meta">{local?'Folder on this computer':<>GitHub · {repo.split('/')[0]}</>} · Python</p></div>
+      <ProjectActions repo={repo}/>
+    </div>
+    <nav className="project-tabs" aria-label="Project navigation">{[['overview','Overview','project'],['runs','Run history','runs'],['ai-review','Pull request review','ai-review']].map(([key,label,route])=><a key={key} href={'#'+route+'/'+encoded} aria-current={active===key?'page':undefined}>{label}</a>)}</nav>
+  </div>
 }
 
 type ModuleTarget={id:string;label:string;description:string}
@@ -33,6 +43,7 @@ export function ProjectHome({repo}:{repo:string}){
   const [version,setVersion]=useState(0)
   const [drafts,setDrafts]=useState<{id:string;origin_profile_id:string}[]>([])
   const [descriptions,setDescriptions]=useState<Record<string,string>>({})
+  const [depth,setDepth]=useState<'quick'|'thorough'>()
   const [job,setJob]=useState<Job>()
 
   useEffect(()=>{
@@ -86,6 +97,9 @@ export function ProjectHome({repo}:{repo:string}){
   const hasFailures=Boolean(latestSummary?.failed&&latestSummary.failed>0)
   const passRate=latestSummary?.total?Math.round((latestSummary.passed/latestSummary.total)*100):(latestRun?.status==='passed'?100:0)
 
+  const chosenDepth:'quick'|'thorough'=depth??(targets.length>10?'quick':'thorough')
+  const estimate=targets.length?(chosenDepth==='quick'?`about ${Math.max(1,Math.round(targets.length*1))} minute${targets.length>1?'s':''}`:`about ${targets.length*2}–${targets.length*4} minutes`):''
+
   async function handleAutoPipeline(){
     setActionError('');setActionMessage('')
     try{
@@ -110,7 +124,7 @@ export function ProjectHome({repo}:{repo:string}){
         ?'Step 2 of 3 · Generating draft tests module by module with the company model. Large projects can take several minutes…'
         :'Step 2 of 3 · Installing dependencies into an isolated environment, then generating draft tests. This can take several minutes…')
       setActionBusy('')
-      const updated=await runJob<ExecutionProfile&{draft_suite_id?:string}>('executions/profiles/'+activeProf.id+'/auto-pipeline',{profile_hash:activeProf.profile_hash},setJob as (j:Job)=>void)
+      const updated=await runJob<ExecutionProfile&{draft_suite_id?:string}>('executions/profiles/'+activeProf.id+'/auto-pipeline',{profile_hash:activeProf.profile_hash,depth:chosenDepth},setJob as (j:Job)=>void)
       finishPipeline(updated)
     }catch(e){setActionError(e instanceof Error?e.message:String(e))}
     finally{setActionBusy('');setJob(undefined);setVersion(v=>v+1)}
@@ -159,12 +173,7 @@ export function ProjectHome({repo}:{repo:string}){
   }
 
   return <div className="project-home">
-    <div className="project-identity">
-      <span className="eyebrow">{repo.startsWith('local/')?'Folder on this computer':'GitHub repository'}</span>
-      <h2>{repo.replace(/^local\//,'')}</h2>
-      <p>Python project</p>
-    </div>
-    
+
     <ProjectNavigation repo={repo} active="overview"/>
 
     {loading&&<p role="status">Loading project…</p>}
@@ -199,13 +208,19 @@ export function ProjectHome({repo}:{repo:string}){
         <li><strong>Run</strong>See which behaviours fail and why, in plain language.</li>
       </ol>
       {drafts.length>0&&<div className="notice" style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:'12px',flexWrap:'wrap',marginBottom:'14px'}}>
-        <span><strong>{drafts.length} draft{drafts.length>1?'s':''} waiting for your review.</strong> Nothing runs until you approve it.</span>
+        <span><strong>Your latest draft is waiting for your review.</strong> Nothing runs until you approve it.</span>
         <a className="button primary-cta" href={'#execution/'+drafts[drafts.length-1].origin_profile_id+'/generate/'+drafts[drafts.length-1].id}>Review now →</a>
       </div>}
       <div className="action-group" style={{display:'flex',flexWrap:'wrap',gap:'10px',alignItems:'center'}}>
+        <fieldset className="depth-choice" disabled={!!actionBusy||!!job}>
+          <legend className="sr-only">How thorough</legend>
+          <label className={chosenDepth==='quick'?'selected':''}><input type="radio" name="depth" checked={chosenDepth==='quick'} onChange={()=>setDepth('quick')}/><strong>Quick</strong><span>about 1 minute per file</span></label>
+          <label className={chosenDepth==='thorough'?'selected':''}><input type="radio" name="depth" checked={chosenDepth==='thorough'} onChange={()=>setDepth('thorough')}/><strong>Thorough</strong><span>2–4 minutes per file, finds more problems</span></label>
+        </fieldset>
         <button className={'button '+(drafts.length?'secondary':'primary-cta')} disabled={!!actionBusy||!!job} onClick={handleAutoPipeline}>
           {job?'Working…':profile?.environment?'Generate new tests':'Start: generate tests'}
         </button>
+        {estimate&&!job&&<span className="field-help">{targets.length} file{targets.length>1?'s':''} · {estimate} the first time; unchanged files are reused next time.</span>}
         {latestRun?.suite_id&&<button className="button secondary" disabled={!!actionBusy} onClick={handleExportLocal}>Save tests into my project</button>}
         {latestRun?.suite_id&&!repo.startsWith('local/')&&<button className="button secondary" disabled={!!actionBusy} onClick={handlePushGitHub}>Open a GitHub pull request</button>}
       </div>

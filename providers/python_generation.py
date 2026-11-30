@@ -389,7 +389,7 @@ def _request_plan(messages,policy,start_time):
             messages=messages+[{'role':'user','content':note}]
 
 
-def _shard(snapshot,config,environment,request,policy,file_path,trial,modules,tracer=None):
+def _shard(snapshot,config,environment,request,policy,file_path,trial,modules,tracer=None,quick=False):
     directory,context=context_for(snapshot,config,request)
     started=monotonic()
     source_text=json.dumps(context['sources'])[:400000]
@@ -422,7 +422,7 @@ def _shard(snapshot,config,environment,request,policy,file_path,trial,modules,tr
     validate_proposal(snapshot,config,{'files':[{'path':file_path,'content':code}],'metadata':{'context':context,'test_directory':directory}},'check')
     scenarios=[{'name':name,'description':descriptions.get(name,'Verifies '+name.removeprefix('test_').replace('_',' ')+'.')} for name in _names(code)]
     files=[{'path':file_path,'content':code}];records=[record] if record else []
-    if trial is not None:
+    if trial is not None and not quick:
         extra=_complete_coverage(snapshot,config,environment,policy,trial,modules,tracer,messages,request['selection'][0],
                                  code,file_path.removesuffix('.py')+'_paths.py',context,directory)
         if extra:
@@ -519,8 +519,20 @@ def generate(snapshot,config,environment,request,key,policy,trial=None,tracer=No
     directory=relative(request.get('options',{}).get('test_directory','tests' if (root/'tests').is_dir() else '.'))
     _,modules=catalog(snapshot,config)
     files,scenarios,selected,checks,skipped=[],[],[],[],[]
+    module_results=[]
+    reuse=request.get('reuse') or {}
+    quick=request.get('depth')=='quick'
     title=None
     for index,mod_id in enumerate(selection):
+        source=next((m['source'] for m in modules.values() if m['id']==mod_id),'')
+        sha=hashlib.sha256(source.encode()).hexdigest()
+        earlier=reuse.get(mod_id+'@'+sha)
+        if earlier and earlier.get('files') and not any((root/f['path']).exists() for f in earlier['files']):
+            # This file has not changed since its tests were last written: reuse them instead of asking the AI again.
+            report('generate',f'{mod_id} has not changed; reusing its tests ({index+1} of {len(selection)})…',index,len(selection))
+            files+=earlier['files'];scenarios+=earlier.get('scenarios',[]);checks+=earlier.get('checks',[])
+            selected+=earlier.get('selected',[]);module_results.append(earlier)
+            continue
         report('generate',f'Writing tests for {mod_id} ({index+1} of {len(selection)})…',index,len(selection))
         if len(selection)==1:
             file_path=(directory+'/' if directory!='.' else '')+'test_tracefold_'+key+'.py'
@@ -529,7 +541,7 @@ def generate(snapshot,config,environment,request,key,policy,trial=None,tracer=No
             file_path=(directory+'/' if directory!='.' else '')+f'test_tracefold_{safe_name}_{key[:6]}.py'
         shard_request={'selection':[mod_id],'intent':request.get('intent'),'options':request.get('options',{})}
         try:
-            shard_files,file_scenarios,context,_,_,shard_records,title=_shard(snapshot,config,environment,shard_request,policy,file_path,trial,modules,tracer)
+            shard_files,file_scenarios,context,_,_,shard_records,title=_shard(snapshot,config,environment,shard_request,policy,file_path,trial,modules,tracer,quick)
         except ProviderError as failure:
             if len(selection)==1:
                 raise
@@ -537,6 +549,7 @@ def generate(snapshot,config,environment,request,key,policy,trial=None,tracer=No
             continue
         files.extend(shard_files);scenarios.extend(file_scenarios);selected.extend(context.get('selected',[]))
         checks.extend(shard_records)
+        module_results.append({'module':mod_id,'sha':sha,'files':shard_files,'scenarios':file_scenarios,'checks':shard_records,'selected':context.get('selected',[])})
     if not files:
         raise ProviderError('No module produced a valid test file. '+'; '.join(f"{item['module']}: {item['reason'][:160]}" for item in skipped))
     suite_result={}
@@ -550,7 +563,9 @@ def generate(snapshot,config,environment,request,key,policy,trial=None,tracer=No
     metadata={'title':title if len(selection)==1 else f'Draft tests for {len(files)} modules',
               'scenarios':scenarios,'context':{'selected':selected,'scope':'One module per generation call with one-hop local imports'},
               'test_directory':directory,'component_root':config['component_root'],'model':model_settings.model('test_model'),
-              'skipped_modules':skipped,'self_check':checks,'suite_check':suite_result,'seconds':round(monotonic()-start,2)}
+              'skipped_modules':skipped,'self_check':checks,'suite_check':suite_result,'seconds':round(monotonic()-start,2),
+              'depth':'quick' if quick else 'thorough','reused_modules':sum(1 for m in module_results if m in reuse.values()),
+              'module_results':[{**m,'files':[f for f in files if f in m['files']]} for m in module_results]}
     return validate_proposal(snapshot,config,{'files':files,'metadata':metadata},key)
 
 
