@@ -63,7 +63,7 @@ Projects provide search/reset/refresh. Load failures provide retry at the affect
 
 ## Support boundary
 
-The implemented repository profile is public GitHub + Python 3.11/Linux/pip/pytest. It preserves supported project installation, internal imports, fixtures/configuration, selected plugins and full native case IDs. Generation is bounded: up to three modules and 3–8 test functions in one reserved file. It is not automatic exhaustive generation for an entire repository.
+The implemented repository profile is Python/pip/pytest for public GitHub repositories or local folders, executed in Docker or an isolated host virtualenv. It preserves supported project installation, internal imports, fixtures/configuration, selected plugins and full native case IDs. Generation produces one reviewed test file per eligible module; the number of tests follows the module rather than a fixed cap. Generated tests are drafts until an engineer approves them.
 
 Private access, other runtimes, service/GPU/device profiles, coverage, CI/PR execution automation and shared accounts/authorization are not delivered by that profile. Their single planning reference is the roadmap.
 

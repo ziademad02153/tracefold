@@ -1,3 +1,5 @@
+import {runJob,type Job} from './jobs'
+import {JobProgress} from './JobProgress'
 import {useEffect,useRef,useState} from 'react'
 import {api} from './api'
 import {ProjectNavigation} from './ProjectHome'
@@ -11,6 +13,7 @@ export function RepositoryExecution({repo,profileId,views,focusRunId,focusSuiteI
   const [ref,setRef]=useState(repo?.startsWith('local/')?'local':'main'),[component,setComponent]=useState('.')
   const [discovery,setDiscovery]=useState<Discovery>(),[config,setConfig]=useState<Record<string,unknown>>({})
   const [profiles,setProfiles]=useState<ExecutionProfile[]>([]),[profile,setProfile]=useState<ExecutionProfile>()
+  const [pipelineJob,setPipelineJob]=useState<Job>()
   const [historyUnavailable,setHistoryUnavailable]=useState(false)
   const [busy,setBusy]=useState(''),[childBusy,setChildBusy]=useState(''),[loading,setLoading]=useState(true),[error,setError]=useState(''),[version,setVersion]=useState(0)
   const operation=useRef(false)
@@ -64,6 +67,7 @@ export function RepositoryExecution({repo,profileId,views,focusRunId,focusSuiteI
     {profile&&<>
       <section className="environment-strip"><div><span className="eyebrow">Execution environment</span><h3>{profile.requested_ref||'Source '+profile.source.revision.slice(0,12)}</h3><p>{views[profile.provider_id]?.label||profile.provider_id} · {profile.source.revision.slice(0,12)} · Created {timeLabel(profile.created_at)}</p></div><StatusBadge status={profile.state}/>{latest&&<a className="button secondary" href={'#execution/'+profile.id+'/'+latest.id}>View latest result →</a>}<a className="button secondary" href={'#tests/'+encodeURIComponent(profile.repo)+'/copy/'+profile.id}>Change configuration →</a><a className="button secondary" href={'#tests/'+encodeURIComponent(profile.repo)+'/new'}>+ New configuration</a></section>
       {profile.error&&<p className="error" role="alert">{profile.error}</p>}
+      <JobProgress job={pipelineJob}/>
       {profile.state==='interrupted'&&<p className="notice">The last operation was interrupted. Earlier evidence is retained; retry preparation or execution.</p>}
       {!profile.environment&&!generating&&!resultId&&views[profile.provider_id]?.supportsGeneration&&<section className="surface auto-pipeline-card">
         <div className="section-heading">
@@ -71,21 +75,22 @@ export function RepositoryExecution({repo,profileId,views,focusRunId,focusSuiteI
             <p className="eyebrow">Automated verification</p>
             <h2>Project test pipeline</h2>
           </div>
-          <span className="badge">Awaiting 1-click preparation</span>
+          <span className="badge">Not prepared</span>
         </div>
         <p>
-          Approves configuration, builds isolated Docker sandbox, synthesizes unit & integration tests, and executes the verified suite in one click.
+          Approves this configuration, installs its dependencies into an isolated environment and generates draft tests for review. Nothing runs until you approve the drafts.
         </p>
         <div className="action-group" style={{marginTop:'16px'}}>
           <button
             className="button"
             disabled={running}
             onClick={()=>void action('Preparing environment & running pipeline',async()=>{
-              const updated=await api<ExecutionProfile>('executions/profiles/'+profile.id+'/auto-pipeline',{profile_hash:profile.profile_hash})
-              completedRun(updated)
+              const updated=await runJob<ExecutionProfile&{draft_suite_id?:string}>('executions/profiles/'+profile.id+'/auto-pipeline',{profile_hash:profile.profile_hash},setPipelineJob as (j:Job)=>void).finally(()=>setPipelineJob(undefined))
+              if(updated.draft_suite_id)location.hash='#execution/'+updated.id+'/generate/'+updated.draft_suite_id
+              else setProfile(updated)
             })}
           >
-            Approve & Run Automated Pipeline
+            Prepare & generate draft tests
           </button>
           <button className="button secondary" disabled={running} onClick={()=>void action('Preparing approved environment',async()=>setProfile(await api<ExecutionProfile>('executions/profiles/'+profile.id+'/prepare',{profile_hash:profile.profile_hash})))}>
             Prepare environment only
@@ -102,27 +107,28 @@ export function RepositoryExecution({repo,profileId,views,focusRunId,focusSuiteI
                 <p className="eyebrow">Automated verification</p>
                 <h2>Project test pipeline</h2>
               </div>
-              <span className="badge">Isolated container</span>
+              <span className="badge">{profile.environment.target==='docker-linux'?'Docker sandbox':'Isolated virtualenv'}</span>
             </div>
             <p>
-              Scans candidate source modules, generates unit and integration tests across components, and executes the suite in a clean sandbox.
+              Generates draft tests for every eligible module. Review and approve them on the next screen; only approved tests run.
             </p>
             <div className="action-group" style={{marginTop:'16px'}}>
               <button
                 className="button"
                 disabled={running}
                 onClick={()=>void action('Running automated project pipeline',async()=>{
-                  const updated=await api<ExecutionProfile>('executions/profiles/'+profile.id+'/auto-pipeline',{profile_hash:profile.profile_hash})
-                  completedRun(updated)
+                  const updated=await runJob<ExecutionProfile&{draft_suite_id?:string}>('executions/profiles/'+profile.id+'/auto-pipeline',{profile_hash:profile.profile_hash},setPipelineJob as (j:Job)=>void).finally(()=>setPipelineJob(undefined))
+                  if(updated.draft_suite_id)location.hash='#execution/'+updated.id+'/generate/'+updated.draft_suite_id
+                  else setProfile(updated)
                 })}
               >
-                Run automated pipeline
+                Generate draft tests
               </button>
               <button className="button secondary" disabled={running} onClick={()=>void action('Running existing tests',async()=>completedRun(await api<ExecutionProfile>('executions/profiles/'+profile.id+'/runs',{profile_hash:profile.profile_hash})))}>
                 {profile.runs.some(r=>!r.suite_id)?'Re-run baseline tests':'Run baseline tests'}
               </button>
               <a className="button secondary" href={'#execution/'+profile.id+'/generate'}>
-                Custom test designer →
+                Choose modules manually →
               </a>
             </div>
           </section>}

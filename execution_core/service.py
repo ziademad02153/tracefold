@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from sqlalchemy import Column, JSON, MetaData, String, Table, select, update
 
-from .contracts import Policy, ProviderError, identity, reconcile, checked_payload
+from .contracts import PROGRESS, Policy, ProviderError, identity, reconcile, checked_payload, report
 
 
 def now():
@@ -59,7 +59,7 @@ class ExecutionService:
             runs = [{"id": r.id, **r.payload} for r in connection.execute(select(self.runs).where(self.runs.c.profile_id == profile_id))]
         runs.sort(key=lambda r: r["started_at"])
         state = row.state
-        if state in ("preparing", "running", "generating") and time() - row.payload.get("started_epoch", 0) > self.policy.prepare_seconds + self.policy.run_seconds + self.policy.generation_seconds + 120:
+        if state in ("preparing", "running", "generating") and time() - self._alive(row.payload) > self.policy.prepare_seconds + self.policy.run_seconds + self.policy.generation_seconds + 120:
             state = "interrupted"
         return {"id": row.id, "repo": row.repo, "state": state, **row.payload, "runs": runs}
 
@@ -96,6 +96,7 @@ class ExecutionService:
         checked_payload(request,20000)
         profile,token=self._claim(profile_id,profile_hash,'generating')
         suite_id=uuid4().hex
+        beat=self._heartbeat(profile_id)
         try:
             source=self.snapshots(profile['repo'],profile['source']['revision'])
             if source.public()!=profile['source']:
@@ -109,6 +110,7 @@ class ExecutionService:
             with self.engine.begin() as connection:
                 connection.execute(self.suites.insert().values(id=suite_id,repo=profile['repo'],payload=payload,state='draft',token=uuid4().hex))
         finally:
+            PROGRESS.reset(beat)
             with self.engine.begin() as connection:
                 connection.execute(update(self.profiles).where(self.profiles.c.id==profile_id,self.profiles.c.token==token).values(state='ready'))
         return self.get_suite(suite_id)
@@ -133,6 +135,51 @@ class ExecutionService:
             if changed.rowcount!=1:
                 raise ProviderError('Suite was concurrently modified.')
         return self.get_suite(key)
+
+    def review_suite(self, key, suite_hash, rejected, corrections):
+        """Apply an engineer's per-test review: drop rejected tests, rewrite corrected expectations."""
+        suite=self.get_suite(key)
+        if suite['state']!='draft' or suite_hash!=suite['suite_hash']:
+            raise ProviderError('Only the exact unapproved draft can be reviewed. Reload it.')
+        profile=self.get(suite['origin_profile_id'])
+        provider=self._provider_for(profile)
+        if 'review-suites' not in provider.capabilities:
+            raise ProviderError('This provider does not support behaviour review.')
+        checked_payload({'rejected':rejected,'corrections':corrections},50000)
+        source=self.snapshots(suite['repo'],suite['origin_source']['revision'])
+        proposal=provider.review_suite(source,profile['config'],profile['environment'],suite,rejected,corrections,self._policy_for(profile))
+        proposal=checked_payload(provider.validate_suite(source,profile['config'],proposal,key),self.policy.output_bytes)
+        payload={k:v for k,v in suite.items() if k not in ('id','repo','state')}
+        payload.update(proposal)
+        payload.update({'edited':True,'edited_at':now()})
+        payload['suite_hash']=identity(self._suite_definition(payload))
+        with self.engine.begin() as connection:
+            row=connection.execute(select(self.suites).where(self.suites.c.id==key)).one()
+            if row.state!='draft' or row.payload['suite_hash']!=suite_hash:
+                raise ProviderError('Suite changed during review. Reload it.')
+            connection.execute(update(self.suites).where(self.suites.c.id==key,self.suites.c.token==row.token).values(payload=payload,token=uuid4().hex))
+        return self.get_suite(key)
+
+    def triage_run(self, profile_id, run_id):
+        """Explain each failure in plain language: likely code defect, wrong expectation, or unclear."""
+        profile=self.get(profile_id)
+        run=next((item for item in profile['runs'] if item['id']==run_id),None)
+        if run is None:
+            raise ProviderError('Run was not found for this profile.')
+        provider=self._provider_for(profile)
+        if 'triage-failures' not in provider.capabilities:
+            raise ProviderError('This provider does not support failure analysis.')
+        failures=[test for test in run.get('tests',[]) if test.get('status') in ('failed','error')]
+        if not failures:
+            return {'items':[]}
+        suite=self.get_suite(run['suite_id']) if run.get('suite_id') else None
+        source=self.snapshots(profile['repo'],profile['source']['revision'])
+        result=checked_payload(provider.triage(source,profile['config'],profile['environment'],suite['files'] if suite else [],failures,self._policy_for(profile)),self.policy.output_bytes)
+        result['analysed_at']=now()
+        with self.engine.begin() as connection:
+            row=connection.execute(select(self.runs).where(self.runs.c.id==run_id)).one()
+            connection.execute(update(self.runs).where(self.runs.c.id==run_id).values(payload={**row.payload,'triage':result}))
+        return result
 
     def approve_suite(self, key, suite_hash):
         suite=self.get_suite(key)
@@ -183,7 +230,7 @@ class ExecutionService:
         token = uuid4().hex
         with self.engine.begin() as connection:
             row = connection.execute(select(self.profiles).where(self.profiles.c.id == profile_id)).one()
-            if row.state in ("preparing", "running", "generating") and time() - row.payload.get("started_epoch", 0) <= self.policy.prepare_seconds + self.policy.run_seconds + self.policy.generation_seconds + 120:
+            if row.state in ("preparing", "running", "generating") and time() - self._alive(row.payload) <= self.policy.prepare_seconds + self.policy.run_seconds + self.policy.generation_seconds + 120:
                 raise ProviderError("An operation is already running for this profile.")
             changed = connection.execute(update(self.profiles).where(self.profiles.c.id == profile_id,
                 self.profiles.c.state == row.state, self.profiles.c.token == row.token).values(
@@ -191,6 +238,23 @@ class ExecutionService:
             if changed.rowcount != 1:
                 raise ProviderError("Another operation claimed this profile. Reload it.")
         return profile, token
+
+    @staticmethod
+    def _alive(payload):
+        return max(payload.get("started_epoch", 0), payload.get("heartbeat_epoch", 0))
+
+    def _heartbeat(self, profile_id):
+        """Forward progress to the job and record that the profile operation is still alive."""
+        outer = PROGRESS.get()
+        def reporter(**fields):
+            with self.engine.begin() as connection:
+                row = connection.execute(select(self.profiles).where(self.profiles.c.id == profile_id)).first()
+                if row is not None:
+                    connection.execute(update(self.profiles).where(self.profiles.c.id == profile_id, self.profiles.c.token == row.token)
+                                       .values(payload={**row.payload, "heartbeat_epoch": time()}))
+            if outer is not None:
+                outer(**fields)
+        return PROGRESS.set(reporter)
 
     def _provider_for(self, profile):
         provider = self.provider(profile["provider_id"])
@@ -283,6 +347,7 @@ class ExecutionService:
     def auto_pipeline(self, profile_id, profile_hash):
         profile = self.get(profile_id)
         if not profile.get("environment"):
+            report("prepare", "Installing the project's dependencies into an isolated environment…")
             profile = self.prepare(profile_id, profile_hash)
             if not profile.get("environment"):
                 raise ProviderError(profile.get("error") or "Environment preparation failed.")
@@ -296,6 +361,7 @@ class ExecutionService:
         if not targets:
             return self.run(profile_id, profile_hash)
         selection = [t["id"] for t in targets]
+        report("generate", f"Generating tests for {len(selection)} modules…", 0, len(selection))
         default_dir = context_data.get("options", {}).get("default_test_directory", ".")
         intent = "Auto-generate comprehensive unit and integration tests covering core classes, functions, and state transitions."
         suite = self.generate_suite(profile_id, profile_hash, {
@@ -303,8 +369,9 @@ class ExecutionService:
             "intent": intent,
             "options": {"test_directory": default_dir}
         })
-        approved = self.approve_suite(suite["id"], suite["suite_hash"])
-        return self.run(profile_id, profile["profile_hash"], approved["id"], approved["suite_hash"])
+        # Generated assertions are a draft until an engineer reviews and approves
+        # their exact hash. The pipeline never approves its own output.
+        return {**self.get(profile_id), "draft_suite_id": suite["id"]}
 
     def unlock_profile(self, profile_id):
         with self.engine.begin() as connection:

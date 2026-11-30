@@ -16,7 +16,8 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Column, JSON, MetaData, String, Table, select, update
 
-from ai_review import MODEL
+from ai_review import current_model
+import model_settings
 from test_runner import execute_test, runner_status, summarize
 import os
 
@@ -183,7 +184,7 @@ def suite_cases(session):
 def generate_test(source, function, expected, module_name="target"):
     selected = [function] if isinstance(function, str) else function
     payload = {
-        "model": MODEL, "stream": False, "think": False,
+        "model": current_model(), "stream": False, "think": False,
         "format": TestPlan.model_json_schema(),
         "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 3600}, "keep_alive": "5m",
         "messages": [
@@ -204,7 +205,7 @@ def generate_test(source, function, expected, module_name="target"):
         ],
     }
     for attempt in range(2):
-        request = Request(os.getenv("OLLAMA_BASE_URL", "http://10.11.3.181:11434").rstrip("/") + "/api/chat",
+        request = Request(model_settings.base_url() + "/api/chat",
                           data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
         try:
             with build_opener(ProxyHandler({})).open(request, timeout=150) as response:
@@ -386,7 +387,7 @@ def create_router(engine, github, connected):
         payload = {**plan, "path": request.path, "function": ", ".join(selected),
                    "functions": selected, "mode": request.mode, "module_name": context["module_name"],
                    "expected": request.expected, "sha": sha, "ref": request.ref, "source": source,
-                   "model": MODEL, "suite_version": 2, "test_hash": digest(plan["test_code"]),
+                   "model": current_model(), "suite_version": 2, "test_hash": digest(plan["test_code"]),
                    "created_at": datetime.now(timezone.utc).isoformat(), "approved_at": None,
                    "runner_image": runner_status().get("image_id")}
         session_id = uuid4().hex

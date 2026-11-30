@@ -1,6 +1,6 @@
 # Developer guide
 
-Engineering setup belongs here; the root README remains a product overview. Run commands from the repository root. The validated Windows application setup uses Node.js 22/npm and Python 3.13; repository workloads use their own Python 3.11/Linux provider.
+Engineering setup belongs here; the root README remains a product overview. Run commands from the repository root. The validated Windows application setup uses Node.js 22/npm and Python 3.13; repository workloads run in the Docker provider (Python 3.11/Linux) when Docker is available, otherwise in an isolated per-project virtualenv on an installed host Python.
 
 ## Setup
 
@@ -34,12 +34,17 @@ Do not start a second backend if an existing process owns that port. OpenAPI is 
 | Variable | Behavior |
 |---|---|
 | OLLAMA_BASE_URL | Company model base URL; default http://10.11.3.181:11434 |
-| TRACEFOLD_TEST_MODEL | Repository generation model; default gemma4:e4b |
+| TRACEFOLD_TEST_MODEL | Fallback generation model when none is saved from the UI; default qwen3-coder:30b ([selection record](validation/model-selection-2026-11-30.md)) |
+| TRACEFOLD_REVIEW_MODEL | Fallback PR-review and file-workbench model; default qwen3-coder:30b |
+| TRACEFOLD_TRIAGE_MODEL | Fallback model that judges failures; default qwen3.5:35b-a3b ([why](validation/draft-quality-2026-11-30.md)) |
+| TRACEFOLD_JOB_WORKERS | Concurrent background jobs (generation, review, analysis); default 2 |
+| TRACEFOLD_EXECUTION_MODE | `auto` (Docker if running, else host virtualenv), `docker` or `local` |
+| TRACEFOLD_ENVIRONMENTS_DIR | Host virtualenvs; defaults to `environments` in the application data folder |
 | TRACEFOLD_DATA_DIR | Application data folder; new installations default to a sibling directory named after the checkout, e.g. E:\Tracefold-data for E:\Tracefold |
 | DATABASE_URL | SQLAlchemy URL; defaults to tracefold.db inside the application data folder |
 | POSTGRES_PASSWORD | Required by optional PostgreSQL Compose service |
 
-The app reads process variables, not automatically loaded .env files. Earlier file/PR tools use their fixed gemma4:e4b constant. Switching database URLs does not migrate reports. Compose starts PostgreSQL only; PostgreSQL/migration acceptance is open.
+The app reads process variables, not automatically loaded .env files. The model chosen on the project page is saved in model_settings.json in the application data folder and applies to generation and review. Switching database URLs does not migrate reports. Compose starts PostgreSQL only; PostgreSQL/migration acceptance is open.
 
 ## Verification
 

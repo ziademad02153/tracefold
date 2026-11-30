@@ -8,7 +8,11 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from pydantic import BaseModel, ConfigDict, Field
 
-MODEL = "gemma4:e4b"
+import model_settings
+
+
+def current_model():
+    return model_settings.model("review_model")
 MAX_DIFF_CHARS = 28000
 
 
@@ -52,7 +56,7 @@ def review_diff(diff):
     if not locations:
         raise ValueError("This change has no visible new-side source lines to review.")
     body = {
-        "model": MODEL, "stream": False, "think": False,
+        "model": current_model(), "stream": False, "think": False,
         "format": ReviewResult.model_json_schema(),
         "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 1800},
         "keep_alive": "5m",
@@ -69,7 +73,7 @@ def review_diff(diff):
             {"role": "user", "content": diff},
         ],
     }
-    url = os.getenv("OLLAMA_BASE_URL", "http://10.11.3.181:11434").rstrip("/") + "/api/chat"
+    url = model_settings.base_url() + "/api/chat"
     request = Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     start = monotonic()
     try:
@@ -89,7 +93,7 @@ def review_diff(diff):
     if any((finding.file, finding.line) not in locations for finding in result.findings):
         raise ValueError("The model referenced a line outside the saved diff. Retry the review.")
     return {
-        "model": MODEL, "completed_at": datetime.now(timezone.utc).isoformat(),
+        "model": current_model(), "completed_at": datetime.now(timezone.utc).isoformat(),
         "seconds": round(monotonic() - start, 2),
         "findings": [finding.model_dump() for finding in result.findings],
         "scope": "Saved diff only. Findings are advisory; tests were not executed.",

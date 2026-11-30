@@ -92,6 +92,21 @@ if __name__ == '__main__':
     for relative in reversed(config['pythonpath']):
         sys.path.insert(0,str(component/relative))
     os.environ['PYTEST_DISABLE_PLUGIN_AUTOLOAD']='1'
+    if mode=='trace-generated':
+        # Facts for failure analysis: what each step of the named tests actually did.
+        sys.path.insert(0,str(Path(__file__).resolve().parent))
+        from step_trace import as_text,trace
+        request=json.loads((control_dir/'trace.json').read_text(encoding='utf-8'))
+        traces={}
+        for item in request['tests'][:20]:
+            file=component.joinpath(*PurePosixPath(item['path']).parts)
+            module=PurePosixPath(item['path']).with_suffix('').as_posix().replace('/','.')
+            try:
+                traces[item['path']+'::'+item['test']]=as_text(trace(str(file),module,item['test']))
+            except Exception as failure:
+                traces[item['path']+'::'+item['test']]='No trace: '+type(failure).__name__+': '+str(failure)[:200]
+        Path(destination).write_text(json.dumps(traces))
+        sys.exit(0)
     evidence=Evidence()
     args=['-p','no:cacheprovider']
     for plugin in config['plugins']:

@@ -313,8 +313,40 @@ def review_report(report_id: str):
 
 
 from workbench import create_router
+import model_settings
 
+model_settings.configure(data_root)
 app.include_router(create_router(engine, github, connected))
+
+
+class ModelSelection(BaseModel):
+    test_model: str | None = None
+    review_model: str | None = None
+    triage_model: str | None = None
+
+
+@app.get("/api/settings/models")
+def read_model_settings():
+    try:
+        models, error = model_settings.available(), None
+    except (OSError, ValueError) as failure:
+        models, error = [], "The company model server is unreachable: " + str(failure)[:200]
+    return {"server": model_settings.base_url(), "reachable": error is None, "error": error, "available": models,
+            "selected": {role: model_settings.model(role) for role in model_settings.DEFAULTS},
+            "defaults": model_settings.DEFAULTS}
+
+
+@app.put("/api/settings/models")
+def update_model_settings(request: ModelSelection):
+    values = request.model_dump(exclude_none=True)
+    try:
+        names = {item["name"] for item in model_settings.available()}
+    except (OSError, ValueError):
+        raise HTTPException(503, "The company model server is unreachable; the selection was not changed.")
+    unknown = [value for value in values.values() if value not in names]
+    if unknown:
+        raise HTTPException(422, "Not installed on the model server: " + ", ".join(unknown))
+    return {"selected": model_settings.save(values)}
 
 # Composition root: the core/API never import a concrete runtime provider.
 from execution_core.service import ExecutionService
@@ -322,9 +354,12 @@ from execution_api import create_execution_router
 from snapshot_store import GithubSnapshots
 from providers.python_repository import PythonRepositoryProvider
 
-execution_service = ExecutionService(engine, {'python-pytest': PythonRepositoryProvider()},
+execution_service = ExecutionService(engine, {'python-pytest': PythonRepositoryProvider(environments_dir=os.getenv('TRACEFOLD_ENVIRONMENTS_DIR') or data_root / 'environments')},
     GithubSnapshots(snapshot_directory(root, data_root), github, connected, local_resolver=lambda r: LOCAL_PROJECTS.get(r)))
-app.include_router(create_execution_router(execution_service, connected))
+from execution_core.jobs import JobManager
+
+job_manager = JobManager(engine, workers=int(os.getenv('TRACEFOLD_JOB_WORKERS', '2')))
+app.include_router(create_execution_router(execution_service, connected, job_manager))
 from project_management import create_project_management_router
 
 def delete_local_project(repo):

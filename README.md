@@ -141,7 +141,7 @@ These are the technologies used to build the application and its implemented exe
 | **Application tooling** | <img src="docs/assets/icons/nodejs.svg" height="27" alt="Node.js" /> Node.js / npm |
 | **Persistence** | <img src="docs/assets/icons/sqlite.svg" height="27" alt="SQLite" /> SQLite / SQLAlchemy &nbsp; <img src="docs/assets/icons/postgresql.svg" height="27" alt="PostgreSQL" /> PostgreSQL configuration |
 | **Execution isolation** | <img src="docs/assets/icons/docker.svg" height="27" alt="Docker" /> Docker, prepared project environments and pinned test harnesses |
-| **Local AI** | Company-hosted Ollama and `gemma4:e4b` |
+| **Local AI** | Company-hosted Ollama; `qwen3-coder:30b` by default, selectable per workspace |
 | **Source context** | Public GitHub API, immutable revisions and verified archives |
 
 ## Platform design

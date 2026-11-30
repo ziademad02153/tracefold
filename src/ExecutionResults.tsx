@@ -1,3 +1,6 @@
+import {runJob,type Job} from './jobs'
+import {JobProgress} from './JobProgress'
+import {VerdictNote,type FailureVerdict} from './Verdict'
 import {useEffect,useState} from 'react'
 import {api} from './api'
 import type {ExecutionProfile} from './executionTypes'
@@ -15,6 +18,9 @@ export function ExecutionResults({profile,runId}:{profile:ExecutionProfile;runId
   const [ghToken,setGhToken]=useState('')
   const [prUrl,setPrUrl]=useState('')
   const [showGhPrompt,setShowGhPrompt]=useState(false)
+  const [triageJob,setTriageJob]=useState<Job>()
+  const [triageError,setTriageError]=useState('')
+  const [localTriage,setLocalTriage]=useState<Record<string,{items:FailureVerdict[]}>>({})
 
   useEffect(()=>{setLimit(50)},[search,filter,run?.id])
   useEffect(()=>{setFilter(run?.tests.some(t=>t.status!=='passed')?'attention':'all');if(runId&&run)document.getElementById('run-'+run.id)?.scrollIntoView({block:'start'})},[run?.id,runId])
@@ -24,9 +30,8 @@ export function ExecutionResults({profile,runId}:{profile:ExecutionProfile;runId
     setExporting('download');setExportError('');setExportMessage('')
     try{
       const s=await api<{files:{path:string;content:string}[]}>('executions/suites/'+run.suite_id)
-      const content=s.files?.[0]?.content||''
-      downloadText('test_tracefold_suite.py',content,'text/x-python')
-      setExportMessage('Downloaded test_tracefold_suite.py')
+      for(const file of s.files||[])downloadText(file.path.split('/').at(-1)||'test_tracefold.py',file.content,'text/x-python')
+      setExportMessage(`Downloaded ${s.files?.length||0} test file(s)`)
     }catch(e){setExportError(e instanceof Error?e.message:String(e))}
     finally{setExporting('')}
   }
@@ -106,10 +111,10 @@ export function ExecutionResults({profile,runId}:{profile:ExecutionProfile;runId
       }}>
         <div>
           <h3 style={{margin:0,fontSize:'16px',fontWeight:700}}>
-            {run.status==='passed' ? `All ${summary?.total??run.tests.length} tests passed · Verified in isolated sandbox` : `${summary?.failed??1} test failure${(summary?.failed??1)>1?'s':''} detected`}
+            {run.status==='passed' ? `All ${summary?.total??run.tests.length} tests passed · ${run.environment_snapshot?.target==='docker-linux'?'Docker sandbox':'isolated virtualenv'}` : `${summary?.failed??1} test failure${(summary?.failed??1)>1?'s':''} detected`}
           </h3>
           <p style={{margin:'4px 0 0 0',fontSize:'13px',color:'var(--muted)'}}>
-            {run.suite_id ? 'Approved suite · pytest in Linux container' : 'Baseline tests'} · {timeLabel(run.completed_at)} · Revision {profile.source.revision.slice(0,12)}
+            {run.suite_id ? 'Approved suite' : 'Baseline tests'} · {run.environment_snapshot?.target==='docker-linux'?'Docker container':'isolated virtualenv'} · {timeLabel(run.completed_at)} · Revision {profile.source.revision.slice(0,12)}
           </p>
         </div>
         <div>
@@ -147,12 +152,12 @@ export function ExecutionResults({profile,runId}:{profile:ExecutionProfile;runId
       <div className="section-heading">
         <div>
           <p className="eyebrow">Deliver tests to repository</p>
-          <h2>Export & GitHub Integration</h2>
+          <h2>Add these tests to your project</h2>
         </div>
-        <span className="badge">Docker verified · 100% pass</span>
+        <span className="badge">All approved tests passed</span>
       </div>
       <p>
-        These tests passed verification in isolation. Export them directly to your local project or open a real Pull Request on GitHub.
+        Keep the approved tests with your code so they run on every future change.
       </p>
 
       {exportMessage&&<div className="notice" style={{marginTop:'12px',color:'#166534',background:'rgba(22,101,52,0.08)',padding:'12px 16px',borderRadius:'6px',display:'flex',justifyContent:'space-between',alignItems:'center'}}>
@@ -172,14 +177,14 @@ export function ExecutionResults({profile,runId}:{profile:ExecutionProfile;runId
       </div>}
 
       <div className="action-group" style={{marginTop:'16px',display:'flex',flexWrap:'wrap',gap:'8px'}}>
-        <button className="button" disabled={!!exporting} onClick={handlePushGitHub}>
-          {exporting==='github'?'Creating Pull Request…':'Push to GitHub (Create PR)'}
-        </button>
+        {!profile.repo.startsWith('local/')&&<button className="button" disabled={!!exporting} onClick={handlePushGitHub}>
+          {exporting==='github'?'Creating Pull Request…':'Open a pull request on GitHub'}
+        </button>}
         <button className="button secondary" disabled={!!exporting} onClick={handleSaveLocal}>
-          {exporting==='local'?'Saving to repository…':'Save to local project'}
+          {exporting==='local'?'Saving…':'Save into the project folder'}
         </button>
         <button className="button secondary" disabled={!!exporting} onClick={handleDownloadCode}>
-          {exporting==='download'?'Downloading…':'Download test_suite.py'}
+          {exporting==='download'?'Downloading…':'Download test files'}
         </button>
         <button className="button secondary" disabled={!!exporting} onClick={handleCopyCode}>
           {exporting==='copy'?'Copying…':'Copy test code'}
@@ -190,10 +195,24 @@ export function ExecutionResults({profile,runId}:{profile:ExecutionProfile;runId
       {run.comparison.changes.length?<div className="comparison-list">{run.comparison.changes.map(c=><div key={c.id}><strong>{caseName(c.id)}</strong><span><StatusBadge status={c.before}/> → <StatusBadge status={c.after}/></span></div>)}</div>:<p>No generated case outcomes changed.</p>}
       <p>{run.comparison.added.length} generated cases added · {run.comparison.removed.length} removed{run.comparison.existing_inventory&&` · Existing inventory: ${run.comparison.existing_inventory.added.length} added / ${run.comparison.existing_inventory.removed.length} removed`}</p>
     </section>}
+    {(()=>{
+      const failures=run.tests.filter(t=>t.status==='failed'||t.status==='error')
+      if(!failures.length)return null
+      const triage=localTriage[run.id]||run.triage
+      const counts=triage?{bug:triage.items.filter(i=>i.verdict==='code_bug').length,test:triage.items.filter(i=>i.verdict==='wrong_expectation').length,unclear:triage.items.filter(i=>i.verdict==='unclear').length}:null
+      return <section className="surface failure-analysis">
+        <div className="section-heading"><div><p className="eyebrow">What the failures mean</p><h2>{failures.length} failing test{failures.length>1?'s':''}</h2></div></div>
+        {counts?<p><strong style={{color:'#991b1b'}}>{counts.bug} likely bug{counts.bug===1?'':'s'} in the code</strong> · <strong style={{color:'#92400e'}}>{counts.test} likely wrong expectation{counts.test===1?'':'s'}</strong> · {counts.unclear} need your judgement. Each failure below carries its explanation. This is an AI assessment to guide you, not proof.</p>
+          :<><p>A failing test means the code and the approved expectation disagree. Tracefold can explain each failure in plain language and say which side is more likely wrong.</p>
+          <button className="button" disabled={!!triageJob} onClick={()=>{setTriageError('');void runJob<{items:FailureVerdict[]}>('executions/profiles/'+profile.id+'/runs/'+run.id+'/triage',{},setTriageJob as (j:Job)=>void)
+            .then(result=>setLocalTriage(v=>({...v,[run.id]:result}))).catch(e=>setTriageError(e instanceof Error?e.message:String(e))).finally(()=>setTriageJob(undefined))}}>Explain the failures</button></>}
+        <JobProgress job={triageJob}/>
+        {triageError&&<p className="error" role="alert">{triageError}</p>}
+      </section>})()}
     <section className="surface"><div className="section-heading"><div><p className="eyebrow">Per-test evidence</p><h2>Test results</h2></div><label className="compact-label">Show cases<select aria-label="Filter test results" value={filter} onChange={e=>setFilter(e.target.value)}><option value="all">All cases ({run.tests.length})</option><option value="attention">Needs review ({attention.length})</option><option value="passed">Passed ({run.tests.length-attention.length})</option></select></label></div>
       <label htmlFor="case-search">Find a test</label><input id="case-search" type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search case name or file path"/><p className="field-help" role="status">Showing {visible.length} of {filtered.length} matching cases</p>
       {!visible.length&&<p className="empty-state">No cases match this filter. Choose All cases to view the execution inventory.</p>}
-      {visible.map(test=><details className="test-result" key={test.id} open={test.status!=='passed'}><summary><StatusBadge status={test.status}/><strong>{caseName(test.id)}</strong><span className="case-origin">{test.origin||'existing'} · {test.seconds??0}s</span></summary><p className="location">{test.id}</p><pre>{test.detail||'Assertions completed.'}</pre></details>)}
+      {visible.map(test=><details className="test-result" key={test.id} open={test.status!=='passed'}><summary><StatusBadge status={test.status}/><strong>{caseName(test.id)}</strong><span className="case-origin">{test.origin||'existing'} · {test.seconds??0}s</span></summary><p className="location">{test.id}</p>{(()=>{const v=(localTriage[run.id]||run.triage)?.items.find(i=>test.id.endsWith('::'+i.test)&&(!i.path||test.id.includes(i.path)));return v?<VerdictNote verdict={v}/>:null})()}<pre>{test.detail||'Assertions completed.'}</pre></details>)}
       {visible.length<filtered.length&&<button className="button secondary" onClick={()=>setLimit(v=>v+50)}>Show more test cases</button>}
     </section>
     {profile.runs.length>1&&<section className="surface"><label htmlFor="saved-run-picker">Saved execution</label><select id="saved-run-picker" value={run.id} onChange={e=>showRun(profile.id,e.target.value)}>{[...profile.runs].reverse().map(r=><option key={r.id} value={r.id}>{timeLabel(r.completed_at)} · {statusText(r.status)} · {r.suite_id?'Existing + generated':'Existing tests'} · {r.id.slice(0,8)}</option>)}</select></section>}

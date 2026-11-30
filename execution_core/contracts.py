@@ -1,9 +1,20 @@
 """Contracts contain no tested-language or test-framework assumptions."""
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 import hashlib
 import json
+
+# Long operations report progress through the reporter bound to the current job.
+# Outside a job the reporter is absent and reports are ignored.
+PROGRESS = ContextVar('tracefold_progress', default=None)
+
+
+def report(stage, message, current=None, total=None):
+    reporter = PROGRESS.get()
+    if reporter is not None:
+        reporter(stage=stage, message=message, current=current, total=total)
 
 
 def identity(value):

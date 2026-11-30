@@ -45,6 +45,11 @@ class SuiteRevision(SuiteApproval):
     files: list[dict]
 
 
+class SuiteReview(SuiteApproval):
+    rejected: list[str] = Field(default_factory=list, max_length=500)
+    corrections: dict[str, str] = Field(default_factory=dict)
+
+
 class ExportLocal(BaseModel):
     target_dir: str | None = None
 
@@ -54,8 +59,11 @@ class ExportGithub(BaseModel):
     branch_name: str | None = None
 
 
-def create_execution_router(service, connected):
+def create_execution_router(service, connected, jobs=None):
     router=APIRouter(prefix='/api/executions')
+    if jobs is None:
+        from execution_core.jobs import JobManager
+        jobs=JobManager(service.engine, synchronous=True)
 
     def perform(work):
         try:
@@ -117,10 +125,31 @@ def create_execution_router(service, connected):
             raise HTTPException(422,'The reviewed profile changed. Reload before selecting a revision.')
         return perform(lambda:service.create(item['repo'],request.ref,item['provider_id'],item['config']))
 
-    @router.post('/profiles/{key}/suites',status_code=201)
+    @router.post('/profiles/{key}/suites',status_code=202)
     def generate_suite(key:str,request:GenerateSuite):
-        profile(key)
-        return perform(lambda:service.generate_suite(key,request.profile_hash,request.request))
+        item=profile(key)
+        return jobs.submit('generate',key,item['repo'],lambda:service.generate_suite(key,request.profile_hash,request.request),'Generating draft tests')
+
+    @router.post('/suites/{key}/review',status_code=202)
+    def review_suite(key:str,request:SuiteReview):
+        item=suite(key)
+        return jobs.submit('review',key,item['repo'],lambda:service.review_suite(key,request.suite_hash,request.rejected,request.corrections),'Applying your review')
+
+    @router.post('/profiles/{key}/runs/{run_id}/triage',status_code=202)
+    def triage_run(key:str,run_id:str):
+        item=profile(key)
+        return jobs.submit('triage',run_id,item['repo'],lambda:service.triage_run(key,run_id),'Explaining failures')
+
+    @router.get('/jobs')
+    def list_jobs(repo:str,active:bool=True):
+        connected(repo)
+        return jobs.list(repo,active)
+
+    @router.get('/jobs/{key}')
+    def read_job(key:str):
+        item=perform(lambda:jobs.get(key))
+        connected(item['repo'])
+        return item
 
     @router.get('/providers')
     def providers():
@@ -164,10 +193,10 @@ def create_execution_router(service, connected):
         profile(key)
         return perform(lambda:service.run(key,request.profile_hash,request.suite_id,request.suite_hash))
 
-    @router.post('/profiles/{key}/auto-pipeline')
+    @router.post('/profiles/{key}/auto-pipeline',status_code=202)
     def auto_pipeline(key:str,request:ApproveProfile):
-        profile(key)
-        return perform(lambda:service.auto_pipeline(key,request.profile_hash))
+        item=profile(key)
+        return jobs.submit('pipeline',key,item['repo'],lambda:service.auto_pipeline(key,request.profile_hash),'Preparing and generating draft tests')
 
     @router.post('/profiles/{key}/unlock')
     def unlock(key:str):

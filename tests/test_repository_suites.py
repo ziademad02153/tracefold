@@ -47,17 +47,20 @@ class SuiteCoreTests(unittest.TestCase):
     def draft(self):
         return self.service.generate_suite(self.profile['id'],self.profile['profile_hash'],{'selection':['screen'],'intent':'Expected total is 80'})
 
-    def test_auto_pipeline_scans_generates_approves_and_executes(self):
+    def test_auto_pipeline_drafts_suite_and_never_self_approves(self):
         self.provider.failing = False
         result = self.service.auto_pipeline(self.profile['id'], self.profile['profile_hash'])
-        self.assertEqual(len(result['runs']), 1)
-        run = result['runs'][0]
-        self.assertEqual(run['status'], 'passed')
-        self.assertIsNotNone(run.get('suite_id'))
-        self.assertTrue(any(t['origin'] == 'generated' for t in run['tests']))
+        self.assertEqual(result['runs'], [])
         suites = self.service.list_suites('owner/repo')
         self.assertEqual(len(suites), 1)
-        self.assertEqual(suites[0]['state'], 'approved')
+        self.assertEqual(suites[0]['state'], 'draft')
+        self.assertEqual(result['draft_suite_id'], suites[0]['id'])
+        draft = self.service.get_suite(result['draft_suite_id'])
+        with self.assertRaises(ProviderError):
+            self.service.run(self.profile['id'], self.profile['profile_hash'], draft['id'], draft['suite_hash'])
+        approved = self.service.approve_suite(draft['id'], draft['suite_hash'])
+        run = self.service.run(self.profile['id'], self.profile['profile_hash'], approved['id'], approved['suite_hash'])['runs'][-1]
+        self.assertEqual(run['status'], 'passed')
 
     def test_generic_suite_review_edit_approval_and_fixed_version_replay(self):
         suite=self.draft()
@@ -167,13 +170,12 @@ class RepositoryGenerationTests(unittest.TestCase):
                         def __exit__(self, *args): pass
                     return Resp()
 
-            with patch('providers.python_generation.build_opener', return_value=MockOpener()):
+            with patch('providers.python_quality.build_opener', return_value=MockOpener()):
                 proposal = generate(snapshot, config, env, req, 'k1', Policy())
 
             self.assertEqual(len(calls), 2)
-            self.assertIn("Validation failed", calls[1]['messages'][-1]['content'])
-            self.assertIn("Explicit structural requirements", calls[1]['messages'][-1]['content'])
-            self.assertEqual(proposal['metadata']['attempts'], 2)
+            self.assertIn("was invalid", calls[1]['messages'][-1]['content'])
+            self.assertIn("Duplicate test function names", calls[1]['messages'][-1]['content'])
             self.assertEqual(proposal['files'][0]['content'], valid_code.rstrip() + '\n')
 
     def test_generate_fails_cleanly_after_retry_without_saving(self):
@@ -214,13 +216,12 @@ class RepositoryGenerationTests(unittest.TestCase):
                         def __exit__(self, *args): pass
                     return Resp()
 
-            with patch('providers.python_generation.build_opener', return_value=MockOpener()):
+            with patch('providers.python_quality.build_opener', return_value=MockOpener()):
                 with self.assertRaises(ProviderError) as ctx:
                     generate(snapshot, config, env, req, 'k2', Policy())
 
             self.assertEqual(len(calls), 2)
-            self.assertIn("failed structural validation after retry", str(ctx.exception))
-            self.assertIn("No invalid suite was saved", str(ctx.exception))
+            self.assertIn("did not return a valid test file after a retry", str(ctx.exception))
             self.assertFalse((root / 'tests/test_tracefold_k2.py').exists())
 
 

@@ -34,6 +34,14 @@ Use [Developer guide](../development.md#verification) for current commands. Test
 
 Earlier acceptance recorded 51 passing automated checks and a successful frontend build. Cleanup verification is recorded separately in [repository cleanup](repository-cleanup.md), so historical execution evidence is not presented as a newly repeated model/company run.
 
+## Model selection
+
+[Model selection and review gate](model-selection-2026-11-30.md) compares server models on seeded faults, records the default choice and confirms that generated suites cannot run before approval.
+
+## Draft quality and failure analysis
+
+[Draft self-check and failure analysis](draft-quality-2026-11-30.md) records the end-to-end browser check and the measured effect of execution traces on failure verdicts (0/3 → 6/6, with 6/6 on injected real defects).
+
 ## UI and usability review
 
 [Workspace actions and recovery](workspace-actions-2026-11-05.md) inventories current screens, completes configuration correction/cancellation, draft discard, downloads and error recovery, and distinguishes unavailable data from empty results. It also records the unchanged live profile check and the remaining absence of running-job cancellation.

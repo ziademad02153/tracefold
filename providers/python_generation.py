@@ -12,6 +12,7 @@ from urllib.error import URLError
 from pydantic import BaseModel,ConfigDict,Field
 
 from execution_core.contracts import ProviderError
+import model_settings
 
 
 class Case(BaseModel):
@@ -221,147 +222,163 @@ def validate_proposal(snapshot,config,proposal,key):
             'metadata':{**metadata,'scenarios':scenarios,'component_root':config['component_root']}}
 
 
-def _generate_single_shard(snapshot,config,environment,request,sub_key,policy,start_time,file_path):
-    directory,context=context_for(snapshot,config,request)
-    model=os.getenv('TRACEFOLD_TEST_MODEL','gemma4:e4b')
-    packages=environment['manifest'].get('packages',[])[:60]
-    is_gui=any('gui' in str(t).lower() or 'main' in str(t).lower() or 'dialog' in str(t).lower() for t in request.get('selection',[]))
-    gui_tip=' For PyQt/GUI code, mock the UI event loop or ensure QApplication is headless (os.environ["QT_QPA_PLATFORM"] = "offscreen") so tests never hang.' if is_gui else ''
-    messages=[{'role':'system','content':
-        'You are an expert Principal QA & Test Automation Architect. Generate rigorous, comprehensive pytest suites for selected modules in a real project. '
-        'Organize your tests across 3 COMPREHENSIVE TESTING TIERS: '
-        '1. LAYER 1 (Unit & Functional Logic): Complete happy-path coverage of class initialization, public methods, properties, calculations, and expected return types. '
-        '2. LAYER 2 (Boundary, Negative & Fault Injection): Deliberately attack the code with edge cases (None, 0, negative values, extreme floats, empty strings/lists/dicts, wrong types). Verify with pytest.raises that invalid inputs trigger expected exceptions. Use unittest.mock.patch inside test bodies to simulate hardware disconnection, missing files, or I/O failures. '
-        '3. LAYER 3 (Stateful Integration & Sequential Workflows): Multi-step end-to-end operation sequences exercising component lifecycles (e.g. init -> configure -> process batch -> handle state transition -> persist output -> cleanup). '
-        'CRITICAL TOP-LEVEL SYNTAX RULE: The test file must ONLY contain import statements, an optional module docstring, and def test_...() functions. '
-        'NEVER define any class (NO class statements anywhere in the file). NEVER declare module-level variables or constants outside functions. '
-        'If a mock, dummy object, or test data is needed, define it INSIDE the test function body or use unittest.mock.MagicMock / unittest.mock.patch. '
-        'Use the actual import paths and project APIs, never copy or replace production code. '
-        'Every selected module must be imported and exercised thoroughly. '
-        'Each test MUST have a strictly UNIQUE descriptive name (e.g. test_01_unit_..., test_02_edge_..., test_03_workflow_...). NEVER reuse the same function name. '
-        'Keep tests concise and focused; avoid verbose repetitive boilerplate so the complete suite finishes cleanly within token limits. '
-        'No module-level assignments/helpers; no skip/xfail decorators, network, processes, environment access or dependency installation. '
-        'Use only installed packages, pytest and standard library. Do not mock the APIs being tested. '
-        'Tests must reveal actual bugs rather than change expectations to match broken code. '
-        f'{gui_tip}'
-        'title is one concise sentence; scenarios names exactly match test functions. Return schema-valid JSON.'},
-        {'role':'user','content':json.dumps({'intent':request['intent'],'context':context,'installed_packages':packages,'python':environment['manifest'].get('python')})}]
+SYSTEM_PROMPT = (
+    'You are a principal test engineer. Write a rigorous pytest file for the selected module of a real project, derived from '
+    'its documented and evident intended behaviour (docstrings, names, comments, constants), not from whatever the code happens to do. '
+    'Cover three levels: (1) normal behaviour of every public function, class, method and property; (2) boundaries, invalid input '
+    'and fault handling: None, zero, negatives, extremes, empty values, wrong types, exceptions via pytest.raises, simulated '
+    'hardware/file/network failures with unittest.mock.patch; (3) multi-step workflows and state transitions across the component lifecycle. '
+    'The number of tests follows the module: a tiny helper needs a few, a state machine needs many. No padding, no duplicates. '
+    'FILE RULES: only imports, an optional module docstring and def test_ functions at top level; no classes, no module-level '
+    'variables; build mocks and data inside each test. Use the real import paths and real API exactly as shown in the sources; '
+    'never copy, redefine or mock the code under test. No skip/xfail, no network, no subprocesses, no environment access, no '
+    'dependency installation. Use only installed packages, pytest and the standard library. Every test name is unique. '
+    'If you are unsure what the correct behaviour is, test what the documentation states and do not invent rules. '
+    'SCENARIOS: one per test, same names and order. Each description is a single plain-language sentence a non-programmer can '
+    'verify, in the form "When <situation>, <component> should <expected outcome>." with concrete values, no code. '
+    'title is one concise sentence. Return schema-valid JSON.')
+
+GUI_TIP = ' For GUI code (PyQt/PySide/Tk), create widgets headless (QT_QPA_PLATFORM is already offscreen) and never start an event loop.'
+
+
+def _request_plan(messages,policy,start_time):
+    """Ask the model for a Plan, retrying once with the validation error. Returns (plan, raw_content, attempts)."""
     for attempt in range(2):
-        payload={'model':model,'stream':False,'think':False,'format':Plan.model_json_schema(),
-                 'options':{'temperature':0,'num_ctx':32768,'num_predict':8192},'keep_alive':'5m','messages':messages}
         remaining=policy.generation_seconds-(monotonic()-start_time)
-        if remaining<=0:
-            raise ProviderError('Test generation exceeded its deadline.')
-        call=Request(os.getenv('OLLAMA_BASE_URL','http://10.11.3.181:11434').rstrip('/')+'/api/chat',
-                     data=json.dumps(payload).encode(),headers={'Content-Type':'application/json'})
+        if remaining<=5:
+            raise ProviderError('Test generation exceeded its time limit for this module.')
         try:
-            with build_opener(ProxyHandler({})).open(call,timeout=min(150,remaining)) as response:
-                raw=response.read(500001)
-            if len(raw)>500000:
-                raise ValueError('Model response exceeded output size limit.')
-            data=json.loads(raw)
-            if not data.get('done') or data.get('done_reason')=='length':
-                raise ValueError('Model response was truncated or did not finish.')
-            plan=Plan.model_validate_json(data['message']['content'])
+            from .python_quality import model_call
+            plan=model_call(Plan,messages,min(300,remaining))
             tree=ast.parse(plan.test_code)
             names=[node.name for node in tree.body if isinstance(node,ast.FunctionDef)]
             duplicates=sorted(set(n for n in names if names.count(n)>1))
             if duplicates:
-                raise ValueError(f"Functions must have unique test_ names. Duplicate definitions found: {', '.join(duplicates)}")
+                raise ValueError('Duplicate test function names: '+', '.join(duplicates))
             if names!=[case.name for case in plan.scenarios]:
-                raise ValueError('Scenario names and generated test definitions differ.')
-            return plan,context,directory,attempt+1
-        except (URLError,OSError,TimeoutError) as network_failure:
-            raise ProviderError('Repository test generation did not complete. Check the company model and try again; existing evidence is preserved.') from network_failure
-        except (ValueError,KeyError,TypeError) as parse_failure:
-            if attempt==0:
-                is_truncation='truncated' in str(parse_failure).lower() or (
-                    'data' in locals() and isinstance(data,dict) and data.get('done_reason')=='length'
-                )
-                if is_truncation:
-                    messages+=[
-                        {'role':'user','content':(
-                            "Generation alert: Your previous attempt was too verbose and got truncated by the token limit. "
-                            "Please generate a more concise, compact suite of high-impact test functions. "
-                            "Keep test logic direct and avoid repetitive boilerplate so the entire JSON finishes completely within limits."
-                        )}
-                    ]
-                else:
-                    raw_content=''
-                    if 'data' in locals() and isinstance(data,dict) and isinstance(data.get('message'),dict):
-                        raw_content=str(data['message'].get('content',''))
-                    messages+=[
-                        {'role':'assistant','content':raw_content},
-                        {'role':'user','content':(
-                            f"Validation failed: {parse_failure}. "
-                            "Explicit structural requirements: "
-                            "1. Generate distinct test functions starting with 'test_'. "
-                            "2. Every function must have a completely UNIQUE name. Never reuse or duplicate any test function name. "
-                            "3. The scenarios list must have the exact same unique names in the exact same order. "
-                            "Return a corrected JSON suite adhering strictly to these structural requirements; preserve the original expected behavior."
-                        )}
-                    ]
-                continue
-            raise ProviderError(
-                f"Test generation failed structural validation after retry: {parse_failure}. "
-                "No invalid suite was saved; your module selections and expected behavior are preserved."
-            ) from parse_failure
+                raise ValueError('Scenario names must exactly match the test functions, in order.')
+            return plan,attempt+1
+        except (ValueError,KeyError,TypeError,SyntaxError) as failure:
+            if attempt==1:
+                raise ProviderError(f'The model did not return a valid test file after a retry: {str(failure)[:300]}') from failure
+            note=('Your previous answer was cut off by the length limit. Return a more compact file that still covers the behaviour.'
+                  if 'truncated' in str(failure).lower() else
+                  f'Your previous answer was invalid: {str(failure)[:400]}. Follow the file and scenario rules exactly and return valid JSON.')
+            messages=messages+[{'role':'user','content':note}]
 
 
-def generate(snapshot,config,environment,request,key,policy):
+def _shard(snapshot,config,environment,request,policy,file_path,trial,modules,tracer=None):
+    directory,context=context_for(snapshot,config,request)
+    started=monotonic()
+    is_gui=any(token in json.dumps(context['sources'])[:400000] for token in ('PyQt','PySide','tkinter','QWidget'))
+    messages=[{'role':'system','content':SYSTEM_PROMPT+(GUI_TIP if is_gui else '')},
+              {'role':'user','content':json.dumps({'intent':request['intent'],'context':context,
+                  'installed_packages':environment['manifest'].get('packages',[])[:80],'python':environment['manifest'].get('python')})}]
+    plan,attempts=_request_plan(messages,policy,started)
+    descriptions={case.name:case.description for case in plan.scenarios}
+    record=None
+    code=plan.test_code
+    if trial is not None:
+        from .python_quality import self_check,REPAIR_INSTRUCTION
+        def repair(current,broken):
+            listed=[{'test':name if name!='__file__' else '(whole file failed to load)','error':detail[-2500:]} for name,detail in broken.items()]
+            follow=messages+[{'role':'assistant','content':json.dumps({'title':plan.title,'scenarios':[{'name':n,'description':descriptions.get(n,'')} for n in _names(current)],'test_code':current})},
+                             {'role':'user','content':REPAIR_INSTRUCTION+'\nBroken tests:\n'+json.dumps(listed)}]
+            fixed,_=_request_plan(follow,policy,monotonic())
+            descriptions.update({case.name:case.description for case in fixed.scenarios})
+            return fixed.test_code
+        code,record=self_check(file_path,code,trial,repair,modules,policy,tracer)
+    scenarios=[{'name':name,'description':descriptions.get(name,'Verifies '+name.removeprefix('test_').replace('_',' ')+'.')} for name in _names(code)]
+    return {'path':file_path,'content':code},scenarios,context,directory,attempts,record,plan.title
+
+
+def _names(code):
+    return [node.name for node in ast.parse(code).body if isinstance(node,ast.FunctionDef) and node.name.startswith('test_')]
+
+
+def generate(snapshot,config,environment,request,key,policy,trial=None,tracer=None):
     from .python_repository import relative
+    from execution_core.contracts import report
     selection=request.get('selection',[])
     start=monotonic()
     root=snapshot.path/config['component_root']
     directory=relative(request.get('options',{}).get('test_directory','tests' if (root/'tests').is_dir() else '.'))
-
-    if len(selection)<=1:
-        file_path=(directory+'/' if directory!='.' else '')+'test_tracefold_'+key+'.py'
-        plan,context,directory,attempts=_generate_single_shard(snapshot,config,environment,request,key,policy,start,file_path)
-        metadata={'title':plan.title,'scenarios':[case.model_dump() for case in plan.scenarios],
-                  'context':context,'test_directory':directory,'component_root':config['component_root'],
-                  'model':os.getenv('TRACEFOLD_TEST_MODEL','gemma4:e4b'),'attempts':attempts,'seconds':round(monotonic()-start,2)}
-        proposal={'files':[{'path':file_path,'content':plan.test_code}],'metadata':metadata}
-        return validate_proposal(snapshot,config,proposal,key)
-
-    generated_files=[]
-    combined_scenarios=[]
-    combined_selected=[]
-    max_attempts=1
-
-    for mod_id in selection:
-        remaining=policy.generation_seconds-(monotonic()-start)
-        if remaining<=10 and generated_files:
-            break
-        safe_name=mod_id.replace('/','_').replace('\\','_').removesuffix('.py')
-        file_path=(directory+'/' if directory!='.' else '')+f'test_tracefold_{safe_name}_{key[:6]}.py'
-        shard_req={
-            'selection':[mod_id],
-            'intent':request.get('intent','Verify expected functional behavior, edge cases, and boundary exceptions.'),
-            'options':request.get('options',{})
-        }
+    _,modules=catalog(snapshot,config)
+    files,scenarios,selected,checks,skipped=[],[],[],[],[]
+    title=None
+    for index,mod_id in enumerate(selection):
+        report('generate',f'Writing tests for {mod_id} ({index+1} of {len(selection)})…',index,len(selection))
+        if len(selection)==1:
+            file_path=(directory+'/' if directory!='.' else '')+'test_tracefold_'+key+'.py'
+        else:
+            safe_name=mod_id.replace('/','_').replace('\\','_').removesuffix('.py')
+            file_path=(directory+'/' if directory!='.' else '')+f'test_tracefold_{safe_name}_{key[:6]}.py'
+        shard_request={'selection':[mod_id],'intent':request.get('intent'),'options':request.get('options',{})}
         try:
-            plan,context,_,shard_attempts=_generate_single_shard(snapshot,config,environment,shard_req,key,policy,start,file_path)
-            generated_files.append({'path':file_path,'content':plan.test_code})
-            combined_scenarios.extend([case.model_dump() for case in plan.scenarios])
-            combined_selected.extend(context.get('selected',[]))
-            max_attempts=max(max_attempts,shard_attempts)
-        except Exception as e:
-            print(f"Warning: Shard generation for {mod_id} failed: {e}")
+            file,file_scenarios,context,_,_,record,title=_shard(snapshot,config,environment,shard_request,policy,file_path,trial,modules,tracer)
+        except ProviderError as failure:
+            if len(selection)==1:
+                raise
+            skipped.append({'module':mod_id,'reason':str(failure)[:600]})
             continue
+        files.append(file);scenarios.extend(file_scenarios);selected.extend(context.get('selected',[]))
+        if record:
+            checks.append(record)
+    if not files:
+        raise ProviderError('No module produced a valid test file. '+'; '.join(f"{item['module']}: {item['reason'][:160]}" for item in skipped))
+    report('generate','Validating the draft suite…',len(selection),len(selection))
+    metadata={'title':title if len(selection)==1 else f'Draft tests for {len(files)} modules',
+              'scenarios':scenarios,'context':{'selected':selected,'scope':'One module per generation call with one-hop local imports'},
+              'test_directory':directory,'component_root':config['component_root'],'model':model_settings.model('test_model'),
+              'skipped_modules':skipped,'self_check':checks,'seconds':round(monotonic()-start,2)}
+    return validate_proposal(snapshot,config,{'files':files,'metadata':metadata},key)
 
-    if not generated_files:
-        raise ProviderError("Failed to generate test files for any selected module.")
 
-    metadata={
-        'title':f'Sharded automated verification suite ({len(generated_files)} modules)',
-        'scenarios':combined_scenarios,
-        'context':{'selected':combined_selected,'scope':'Multi-module sharded synthesis'},
-        'test_directory':directory,
-        'component_root':config['component_root'],
-        'model':os.getenv('TRACEFOLD_TEST_MODEL','gemma4:e4b'),
-        'attempts':max_attempts,
-        'seconds':round(monotonic()-start,2)
-    }
-    proposal={'files':generated_files,'metadata':metadata}
-    return validate_proposal(snapshot,config,proposal,key)
+def review(snapshot,config,environment,suite,rejected,corrections,policy,trial=None,tracer=None):
+    """Apply per-test review decisions. Test identifiers are 'path::name'."""
+    from execution_core.contracts import report
+    from .python_quality import CORRECTION_INSTRUCTION,remove_tests,self_check
+    known={f"{file['path']}::{name}" for file in suite['files'] for name in _names(file['content'])}
+    if not isinstance(rejected,list) or not isinstance(corrections,dict) or any(not isinstance(v,str) or not v.strip() or len(v)>2000 for v in corrections.values()):
+        raise ProviderError('Review decisions are malformed.')
+    unknown=(set(rejected)|set(corrections))-known
+    if unknown:
+        raise ProviderError('Review refers to tests that are not in this draft: '+', '.join(sorted(unknown))[:300])
+    _,modules=catalog(snapshot,config)
+    descriptions={item['name']:item['description'] for item in suite['metadata'].get('scenarios',[])}
+    checks={item['path']:item for item in suite['metadata'].get('self_check',[])}
+    files=[]
+    for file in suite['files']:
+        path,code=file['path'],file['content']
+        drop={key.split('::',1)[1] for key in rejected if key.startswith(path+'::')}
+        fix={key.split('::',1)[1]:text for key,text in corrections.items() if key.startswith(path+'::')}
+        if drop:
+            code=remove_tests(code,drop)
+        if fix:
+            report('review',f'Rewriting {len(fix)} corrected test(s) in {path.split("/")[-1]}…')
+            messages=[{'role':'system','content':SYSTEM_PROMPT},
+                      {'role':'user','content':json.dumps({'sources':[{'path':m['id'],'source':m['source']} for m in modules.values()
+                                                                       if m['module'] in code][:6]})},
+                      {'role':'assistant','content':json.dumps({'title':suite['metadata'].get('title','Tests'),
+                          'scenarios':[{'name':n,'description':descriptions.get(n,'')} for n in _names(code)],'test_code':code})},
+                      {'role':'user','content':CORRECTION_INSTRUCTION+'\nCorrections:\n'+json.dumps([{'test':n,'correct_behaviour':t} for n,t in fix.items()])}]
+            plan,_=_request_plan(messages,policy,monotonic())
+            code=plan.test_code
+            descriptions.update({case.name:case.description for case in plan.scenarios})
+        if not _names(code):
+            continue
+        if (drop or fix) and trial is not None:
+            def no_repair(current,broken):
+                raise ProviderError('A corrected test crashes in its own code: '+'; '.join(sorted(broken))[:300]+'. Adjust the correction or reject the test.')
+            code,record=self_check(path,code,trial,no_repair,modules,policy,tracer)
+            checks[path]=record
+        elif path in checks:
+            checks[path]={**checks[path],'preview':{name:value for name,value in checks[path].get('preview',{}).items() if name in _names(code)}}
+        files.append({'path':path,'content':code})
+    if not files:
+        raise ProviderError('Every test was rejected. Generate a new draft instead.')
+    names={n for f in files for n in _names(f['content'])}
+    metadata={**suite['metadata'],'scenarios':[{'name':n,'description':descriptions.get(n,'')} for f in files for n in _names(f['content'])],
+              'self_check':[checks[f['path']] for f in files if f['path'] in checks],
+              'review':{'rejected':sorted(rejected),'corrected':sorted(corrections),'kept':len(names)}}
+    return {'files':files,'metadata':metadata}

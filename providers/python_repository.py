@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from execution_core.contracts import ProviderError, identity
 from .docker_worker import command, remove, run_args
+from . import local_environment
 
 BOOTSTRAP = 'tracefold-pytest:1'
 
@@ -57,7 +58,39 @@ def requirement(value):
 class PythonRepositoryProvider:
     id='python-pytest'
     version='1'
-    capabilities=('repository-snapshot','prepare-environment','collect-existing','run-existing','native-evidence','generate-suites','run-approved-suites')
+    capabilities=('repository-snapshot','prepare-environment','collect-existing','run-existing','native-evidence','generate-suites','run-approved-suites',
+                  'review-suites','triage-failures')
+
+    def __init__(self,environments_dir=None,mode=None):
+        self.environments_dir=Path(environments_dir) if environments_dir else local_environment.default_root()
+        # auto: Docker sandbox when available, otherwise an isolated host virtualenv.
+        self.mode=(mode or os.getenv('TRACEFOLD_EXECUTION_MODE','auto')).lower()
+        if self.mode not in ('auto','docker','local'):
+            raise ValueError('TRACEFOLD_EXECUTION_MODE must be auto, docker or local.')
+
+    def _use_docker(self):
+        if self.mode=='local':
+            return False
+        if self.mode=='docker':
+            return True
+        return self._docker_available()
+
+    def _local_phase(self,venv,tmp_dir,snapshot,label,policy):
+        executor_script=str(Path(__file__).with_name('repository_executor.py').resolve())
+        path=tmp_dir/f'{label}.json'
+        env=local_environment.test_environment(venv,{'TRACEFOLD_CONTROL':str(tmp_dir),'TRACEFOLD_SOURCE':str(snapshot.path.resolve()),
+                                                     'TRACEFOLD_TMP':str(tmp_dir/'exec')})
+        try:
+            proc=subprocess.run([str(local_environment.venv_python(venv)),executor_script,label,str(path)],
+                                env=env,capture_output=True,text=True,timeout=policy.run_seconds,cwd=str(tmp_dir))
+        except subprocess.TimeoutExpired:
+            return {'collected':[],'tests':[],'collection_errors':[{'detail':f'{label} exceeded the {policy.run_seconds}s execution limit.'}],'exit_code':3}
+        if path.is_file():
+            result=json.loads(path.read_text(encoding='utf-8'))
+        else:
+            result={'collected':[],'tests':[],'collection_errors':[{'detail':(proc.stderr or 'No native evidence was produced.')[-12000:]}]}
+        result['exit_code']=proc.returncode
+        return result
 
     def generation_context(self,snapshot,config,environment):
         from .python_generation import generation_context
@@ -67,7 +100,77 @@ class PythonRepositoryProvider:
         if environment.get('manifest',{}).get('suite_execution_version',0)<1:
             raise ProviderError('Rebuild the approved environment to enable pinned generated-suite execution.')
         from .python_generation import generate
-        return generate(snapshot,config,environment,request,key,policy)
+        return generate(snapshot,config,environment,request,key,policy,
+                        trial=lambda files:self._trial(snapshot,config,environment,files,key,policy),
+                        tracer=lambda files,failing:self._trace(snapshot,config,environment,files,failing,policy))
+
+    def review_suite(self,snapshot,config,environment,suite,rejected,corrections,policy):
+        from .python_generation import review
+        return review(snapshot,config,environment,suite,rejected,corrections,policy,
+                      trial=lambda files:self._trial(snapshot,config,environment,files,suite['id'],policy),
+                      tracer=lambda files,failing:self._trace(snapshot,config,environment,files,failing,policy))
+
+    def triage(self,snapshot,config,environment,files,failures,policy):
+        from .python_generation import catalog
+        from .python_quality import source_context_for,triage
+        _,modules=catalog(snapshot,config)
+        items=[]
+        for test in failures:
+            path,_,name=test['id'].rpartition('::')
+            items.append({'test':name,'path':path.removeprefix(config['component_root'].rstrip('/')+'/') if config['component_root']!='.' else path,'detail':test.get('detail','')})
+        known={f['path']:f['content'] for f in files}
+        context=[]
+        for path in {item['path'] for item in items}:
+            code=known.get(path)
+            if code is None and (snapshot.path/config['component_root']/path).is_file():
+                code=(snapshot.path/config['component_root']/path).read_text(encoding='utf-8',errors='replace')
+                files=files+[{'path':path,'content':code}]
+            if code:
+                context+=source_context_for(modules,code,40000)
+        unique={item['path']:item for item in context}
+        generated=[f for f in files if any(f['path']==item['path'] for item in items)]
+        traces=self._trace(snapshot,config,environment,generated,items,policy) if generated else {}
+        return triage(list(unique.values())[:8],files,items,policy.generation_seconds,traces)
+
+    def _trace(self,snapshot,config,environment,files,failing,policy):
+        """Step-by-step facts for failing generated tests (isolated host environments only)."""
+        if environment.get('target')!='local-python':
+            return {}
+        try:
+            venv=local_environment.check(snapshot,config,environment)
+        except ProviderError:
+            return {}
+        with tempfile.TemporaryDirectory(prefix='tracefold-trace-',ignore_cleanup_errors=True) as temporary:
+            tmp_dir=Path(temporary)
+            (tmp_dir/'config.json').write_text(json.dumps(config),encoding='utf-8')
+            (tmp_dir/'suite.json').write_text(json.dumps({'files':files}),encoding='utf-8')
+            (tmp_dir/'trace.json').write_text(json.dumps({'tests':[{'path':f['path'],'test':f['test']} for f in failing]}),encoding='utf-8')
+            output=tmp_dir/'trace-result.json'
+            env=local_environment.test_environment(venv,{'TRACEFOLD_CONTROL':str(tmp_dir),'TRACEFOLD_SOURCE':str(snapshot.path.resolve()),'TRACEFOLD_TMP':str(tmp_dir/'exec')})
+            try:
+                subprocess.run([str(local_environment.venv_python(venv)),str(Path(__file__).with_name('repository_executor.py').resolve()),'trace-generated',str(output)],
+                               env=env,capture_output=True,text=True,timeout=min(60,policy.run_seconds),cwd=str(tmp_dir))
+            except subprocess.TimeoutExpired:
+                return {}
+            return json.loads(output.read_text(encoding='utf-8')) if output.is_file() else {}
+
+    def _trial(self,snapshot,config,environment,files,key,policy):
+        """Run draft files against the source before review. Returns per-test results by name."""
+        suite={'id':key,'files':files,'metadata':{'component_root':config['component_root']}}
+        if environment.get('target')=='local-python':
+            venv=local_environment.check(snapshot,config,environment)
+            with tempfile.TemporaryDirectory(prefix='tracefold-trial-',ignore_cleanup_errors=True) as temporary:
+                tmp_dir=Path(temporary)
+                (tmp_dir/'config.json').write_text(json.dumps(config),encoding='utf-8')
+                (tmp_dir/'suite.json').write_text(json.dumps({'files':files}),encoding='utf-8')
+                collected=self._local_phase(venv,tmp_dir,snapshot,'collect-generated',policy)
+                result=self._local_phase(venv,tmp_dir,snapshot,'run-generated',policy) if collected['exit_code']==0 and collected.get('collected') else collected
+        else:
+            result=self.execute_suite(snapshot,config,environment,suite,policy)
+        tests=[t for t in result.get('tests',[]) if t.get('origin','generated')=='generated']
+        problems=[e.get('detail','') for e in result.get('collection_errors',[]) if e.get('detail')]
+        return {'results':{t['id'].rpartition('::')[2]:{'status':t['status'],'detail':t.get('detail','')} for t in tests},
+                'collection_error':'\n'.join(problems)[-6000:] if problems and not tests else None}
 
     def validate_suite(self,snapshot,config,proposal,key):
         from .python_generation import validate_proposal
@@ -78,30 +181,20 @@ class PythonRepositoryProvider:
             raise ProviderError('Use the same component root when rerunning this approved suite.')
 
     def execute_suite(self,snapshot,config,environment,suite,policy):
-        if environment.get('target') == 'local-python' or not self._docker_available():
+        if environment.get('target') == 'local-python':
+            venv = local_environment.check(snapshot, config, environment)
             self.validate_suite_target(config, suite)
             verified = self.validate_suite(snapshot, config, {'files': suite['files'], 'metadata': suite['metadata']}, suite['id'])
             if verified['files'] != suite['files']:
                 raise ProviderError('Approved file identity changed; execution was blocked.')
-            executor_script = str(Path(__file__).with_name('repository_executor.py').resolve())
             with tempfile.TemporaryDirectory(prefix='tracefold-local-', ignore_cleanup_errors=True) as temporary:
                 tmp_dir = Path(temporary)
                 (tmp_dir / 'config.json').write_text(json.dumps(config), encoding='utf-8')
                 (tmp_dir / 'suite.json').write_text(json.dumps({'files': suite['files']}), encoding='utf-8')
-                
-                env_vars = os.environ.copy()
-                env_vars['TRACEFOLD_CONTROL'] = str(tmp_dir)
-                env_vars['TRACEFOLD_SOURCE'] = str(snapshot.path.resolve())
-                env_vars['TRACEFOLD_TMP'] = str(tmp_dir / 'exec')
-                
+
                 def phase(label):
-                    path = tmp_dir / f'{label}.json'
-                    proc = subprocess.run([sys.executable, executor_script, label, str(path)],
-                                          env=env_vars, capture_output=True, text=True, timeout=policy.run_seconds)
-                    result = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {'collected':[],'tests':[],'collection_errors':[{'detail':proc.stderr or 'No native evidence'}]}
-                    result['exit_code'] = proc.returncode
-                    return result
-                
+                    return self._local_phase(venv, tmp_dir, snapshot, label, policy)
+
                 bc = phase('collect-existing')
                 baseline_empty = bc['exit_code'] == 5 and not bc.get('collection_errors')
                 b = phase('run-existing') if bc['exit_code'] == 0 and bc.get('collected') else bc
@@ -131,12 +224,12 @@ class PythonRepositoryProvider:
                     'inventory_matches': inventory_ok,
                     'effective_config': {'existing': b.get('effective_config'), 'generated': g.get('effective_config')},
                     'coverage': g.get('coverage') or b.get('coverage'),
-                    'execution_mode': 'Local Python environment (Zero Docker)'
+                    'execution_mode': 'separate existing and generated phases in an isolated host virtualenv'
                 }
                 raw = json.dumps(result).encode('utf-8')
                 return {
                     **result,
-                    'log': 'Local execution completed successfully.',
+                    'log': 'Executed in isolated environment ' + venv.name + '.',
                     'artifacts': [{'media_type': 'application/json', 'name': 'suite-native-evidence.json',
                                    'sha256': hashlib.sha256(raw).hexdigest(), 'content': raw.decode('utf-8')}]
                 }
@@ -213,7 +306,9 @@ class PythonRepositoryProvider:
             except (OSError,UnicodeError):
                 pass
         host_py = f"{sys.version_info.major}.{sys.version_info.minor}"
+        docker=self._use_docker()
         return {'component_root':component,'runtime_profiles':sorted(list({'3.11', host_py})),
+                'recommended_runtime':'3.11' if docker else host_py,'execution_mode':'docker' if docker else 'local-venv',
                 'project_name':manifest.get('project',{}).get('name'),
                 'requires_python':manifest.get('project',{}).get('requires-python'),
                 'installable':any((root/name).is_file() for name in ['pyproject.toml','setup.py','setup.cfg']),
@@ -224,9 +319,9 @@ class PythonRepositoryProvider:
                 'build_requires':manifest.get('build-system',{}).get('requires',[]),
                 'optional_extras':list(manifest.get('project',{}).get('optional-dependencies',{})),
                 'test_files':sum(name.endswith('.py') and (name.split('/')[-1].startswith('test_') or name.endswith('_test.py')) for name in names),
-                'limits':['Supported profiles: 3.10, 3.11, 3.12, 3.13 / Zero-Docker and Container sandboxes',
-                          'Automated dependency resolution for repository requirements',
-                          'Multi-layer test synthesis & real-time pytest-cov coverage']}
+                'limits':['Docker sandbox (Linux, Python 3.11) when Docker is available; otherwise an isolated per-project virtualenv on an installed host Python',
+                          'Declared requirements and pyproject dependencies are installed into that environment only',
+                          'Host virtualenv mode isolates dependencies; it is not a security sandbox']}
 
     def validate(self,snapshot,config):
         config={key:value for key,value in config.items() if key not in ('resolved_inputs','manifest_hashes')}
@@ -307,59 +402,8 @@ class PythonRepositoryProvider:
         return output.strip()
 
     def prepare(self,snapshot,config,policy):
-        if not self._docker_available():
-            installed_packages = []
-            install_logs = []
-            resolved = config.get('resolved_inputs', [])
-            missing = []
-
-            try:
-                import importlib.metadata
-                installed_names = {dist.metadata['Name'].lower() for dist in importlib.metadata.distributions() if dist.metadata and dist.metadata.get('Name')}
-            except Exception:
-                installed_names = set()
-
-            for item in resolved:
-                try:
-                    req_name = Requirement(item).name.lower()
-                    if req_name not in installed_names:
-                        missing.append(item)
-                    else:
-                        installed_packages.append(item)
-                except Exception:
-                    pass
-
-            if missing:
-                install_logs.append(f"Auto-resolving {len(missing)} missing dependencies: {', '.join(missing)}")
-                cmd = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-warn-script-location", *missing]
-                try:
-                    p = subprocess.run(cmd, capture_output=True, text=True, timeout=min(180, policy.prepare_seconds))
-                    if p.returncode == 0:
-                        install_logs.append(f"Successfully installed: {', '.join(missing)}")
-                        installed_packages.extend(missing)
-                    else:
-                        install_logs.append(f"Pip warning/error installing dependencies: {p.stderr[:500]}")
-                except Exception as ex:
-                    install_logs.append(f"Dependency installation error: {ex}")
-            else:
-                install_logs.append("All declared dependencies are satisfied in local environment.")
-
-            return {
-                'status': 'ready',
-                'id': 'local-python',
-                'target': 'local-python',
-                'base_image': 'local-python',
-                'source_hash': snapshot.content_hash,
-                'profile_inputs_hash': identity(config),
-                'manifest': {
-                    'suite_execution_version': 1,
-                    'executor_sha256': 'local',
-                    'python_version': sys.version.split()[0],
-                    'packages': installed_packages,
-                },
-                'log': '\n'.join(install_logs) or 'Zero-Docker local host execution environment initialized.',
-                'dependency_mode': 'Local host virtualenv (Zero Docker)'
-            }
+        if not self._use_docker():
+            return local_environment.prepare(snapshot,config,policy,self.environments_dir)
         deadline=monotonic()+policy.prepare_seconds
         def remaining(cap):
             budget=min(cap,deadline-monotonic())
@@ -415,39 +459,25 @@ class PythonRepositoryProvider:
             remove('volume',volume)
 
     def execute(self,snapshot,config,environment,policy):
-        if environment.get('target') == 'local-python' or not self._docker_available():
-            executor_script = str(Path(__file__).with_name('repository_executor.py').resolve())
+        if environment.get('target') == 'local-python':
+            venv = local_environment.check(snapshot, config, environment)
             with tempfile.TemporaryDirectory(prefix='tracefold-local-', ignore_cleanup_errors=True) as temporary:
                 tmp_dir = Path(temporary)
                 (tmp_dir / 'config.json').write_text(json.dumps(config), encoding='utf-8')
-                
-                env_vars = os.environ.copy()
-                env_vars['TRACEFOLD_CONTROL'] = str(tmp_dir)
-                env_vars['TRACEFOLD_SOURCE'] = str(snapshot.path.resolve())
-                env_vars['TRACEFOLD_TMP'] = str(tmp_dir / 'exec')
-                
-                c_path = tmp_dir / 'collect.json'
-                c = subprocess.run([sys.executable, executor_script, 'collect', str(c_path)],
-                                   env=env_vars, capture_output=True, text=True, timeout=policy.run_seconds)
-                result = json.loads(c_path.read_text(encoding='utf-8')) if c_path.is_file() else {}
+                result = self._local_phase(venv, tmp_dir, snapshot, 'collect', policy)
                 inventory = result.get('collected', [])
-                if c.returncode == 0 and inventory:
-                    r_path = tmp_dir / 'run.json'
-                    subprocess.run([sys.executable, executor_script, 'run', str(r_path)],
-                                   env=env_vars, capture_output=True, text=True, timeout=policy.run_seconds)
-                    result = json.loads(r_path.read_text(encoding='utf-8')) if r_path.is_file() else {}
+                if result['exit_code'] == 0 and inventory:
+                    result = self._local_phase(venv, tmp_dir, snapshot, 'run', policy)
                     result['collection_inventory'] = inventory
-                    result['inventory_matches'] = (inventory == result.get('collected'))
+                    result['inventory_matches'] = inventory == result.get('collected')
+                    if not result['inventory_matches']:
+                        result['collection_errors'] = result.get('collection_errors', []) + [{'detail': 'Collection and execution inventories differ.'}]
                 else:
                     result['inventory_matches'] = False
-                
                 raw = json.dumps(result).encode('utf-8')
-                return {
-                    **result,
-                    'log': 'Local baseline execution completed.',
-                    'artifacts': [{'media_type': 'application/json', 'name': 'native-test-evidence.json',
-                                   'sha256': hashlib.sha256(raw).hexdigest(), 'content': raw.decode('utf-8')}]
-                }
+                return {**result, 'log': 'Baseline executed in isolated environment ' + venv.name + '.',
+                        'artifacts': [{'media_type': 'application/json', 'name': 'native-test-evidence.json',
+                                       'sha256': hashlib.sha256(raw).hexdigest(), 'content': raw.decode('utf-8')}]}
         if environment.get('source_hash')!=snapshot.content_hash or environment.get('profile_inputs_hash')!=identity(config):
             raise ProviderError('Prepared environment does not match this source/configuration.')
         if not environment.get('manifest',{}).get('executor_sha256'):

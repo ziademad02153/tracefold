@@ -3,6 +3,9 @@ import {api} from './api'
 import type {ExecutionActivity,ExecutionProfile} from './executionTypes'
 import {StatusBadge,statusText,timeLabel,showRun} from './executionUi'
 import {ProjectActions} from './ProjectActions'
+import {ModelSelector} from './ModelSelector'
+import {JobProgress} from './JobProgress'
+import {runJob,waitForJob,type Job} from './jobs'
 
 export type ProjectRun={id:string;session_id:string;status:string;completed_at:string;sha:string;summary?:{total:number;passed:number;failed:number;blocked:number;skipped:number;not_run:number}|null}
 export type ProjectSummary={repo:string;suite_count:number;test_count:number;run_count:number;latest_run:ProjectRun|null;suites:{id:string;function:string;path:string;test_count:number;created_at:string}[];runs:ProjectRun[]}
@@ -29,6 +32,8 @@ export function ProjectHome({repo}:{repo:string}){
   const [version,setVersion]=useState(0)
   const [testFilter,setTestFilter]=useState<'all'|'failed'|'passed'>('all')
   const [categoryFilter,setCategoryFilter]=useState<string>('all')
+  const [drafts,setDrafts]=useState<{id:string;origin_profile_id:string}[]>([])
+  const [job,setJob]=useState<Job>()
 
   useEffect(()=>{
     let active=true;setLoading(true);setActionError('')
@@ -40,6 +45,12 @@ export function ProjectHome({repo}:{repo:string}){
         ])
         if(!active)return
         if(actRes.status==='fulfilled'&&actRes.value.length)setActivity(actRes.value[0])
+        api<Job<ExecutionProfile&{draft_suite_id?:string}>[]>('executions/jobs?repo='+encodeURIComponent(repo)).then(list=>{
+          const running=list.find(item=>item.kind==='pipeline')
+          if(active&&running&&!job)void followPipeline(running)
+        }).catch(()=>null)
+        api<{id:string;state:string;origin_profile_id:string}[]>('executions/suites?repo='+encodeURIComponent(repo))
+          .then(list=>{if(active)setDrafts(list.filter(item=>item.state==='draft'))}).catch(()=>null)
         if(profRes.status==='fulfilled'&&profRes.value.length){
           const list=profRes.value
           setProfiles([...list].reverse())
@@ -65,46 +76,45 @@ export function ProjectHome({repo}:{repo:string}){
   const passRate=latestSummary?.total?Math.round((latestSummary.passed/latestSummary.total)*100):(latestRun?.status==='passed'?100:0)
 
   async function handleAutoPipeline(){
-    setActionBusy('Initializing autonomous test synthesis and local pytest engine…')
     setActionError('');setActionMessage('')
     try{
       let activeProf=profile
       if(!activeProf){
-        setActionBusy('Connecting repository and analyzing source modules…')
+        setActionBusy('Step 1 of 3 · Reading the project and detecting its Python setup…')
         const targetRef = repo.startsWith('local/') ? 'local' : 'main'
-        const disc=await api<{source:any;provider_id:string;discovery:any}>('executions/discover',{
-          repo,
-          ref: targetRef,
-          provider_id: 'python-pytest',
-          component: '.'
-        },'POST')
-        const pythonEnv = disc.discovery?.python_environments?.[0]?.runtime || '3.11'
-        const reqFiles = disc.discovery?.pytest_dependency_files || []
+        const disc=await api<{source:any;provider_id:string;discovery:any}>('executions/discover',{repo,ref:targetRef,provider_id:'python-pytest',component:'.'},'POST')
         const defaultCfg = {
-          component_root: '.',
-          runtime: pythonEnv,
-          requirements_files: reqFiles,
-          pythonpath: ['.'],
-          install_project: false,
-          extras: []
+          component_root:'.',
+          runtime:disc.discovery?.recommended_runtime||'3.11',
+          requirements_files:disc.discovery?.requirements_files||[],
+          pythonpath:['.'],
+          install_project:false,
+          extras:[]
         }
-        activeProf=await api<ExecutionProfile>('executions/profiles',{
-          repo,
-          requested_ref: targetRef,
-          ref: targetRef,
-          provider_id: 'python-pytest',
-          config: defaultCfg
-        },'POST')
+        activeProf=await api<ExecutionProfile>('executions/profiles',{repo,requested_ref:targetRef,ref:targetRef,provider_id:'python-pytest',config:defaultCfg},'POST')
         setProfile(activeProf)
       }
-      setActionBusy('Synthesizing tests with company model and executing pytest locally…')
-      const updated=await api<ExecutionProfile>('executions/profiles/'+activeProf.id+'/auto-pipeline',{profile_hash:activeProf.profile_hash},'POST')
-      setProfile(updated)
-      setActionMessage('Pipeline completed successfully! All generated tests verified in local Python.')
-      const r=updated.runs.at(-1)
-      if(r)showRun(updated.id,r.id)
+      setActionBusy(activeProf.environment
+        ?'Step 2 of 3 · Generating draft tests module by module with the company model. Large projects can take several minutes…'
+        :'Step 2 of 3 · Installing dependencies into an isolated environment, then generating draft tests. This can take several minutes…')
+      setActionBusy('')
+      const updated=await runJob<ExecutionProfile&{draft_suite_id?:string}>('executions/profiles/'+activeProf.id+'/auto-pipeline',{profile_hash:activeProf.profile_hash},setJob as (j:Job)=>void)
+      finishPipeline(updated)
     }catch(e){setActionError(e instanceof Error?e.message:String(e))}
-    finally{setActionBusy('');setVersion(v=>v+1)}
+    finally{setActionBusy('');setJob(undefined);setVersion(v=>v+1)}
+  }
+
+  function finishPipeline(updated:ExecutionProfile&{draft_suite_id?:string}){
+    setProfile(updated)
+    if(updated.draft_suite_id){location.hash='#execution/'+updated.id+'/generate/'+updated.draft_suite_id;return}
+    if(updated.error)setActionError(updated.error)
+    else setActionMessage('Environment ready. No modules are eligible for generation; run the existing tests from Environment & runs.')
+  }
+
+  async function followPipeline(running:Job<ExecutionProfile&{draft_suite_id?:string}>){
+    try{finishPipeline(await waitForJob(running,setJob as (j:Job)=>void))}
+    catch(e){setActionError(e instanceof Error?e.message:String(e))}
+    finally{setJob(undefined);setVersion(v=>v+1)}
   }
 
   async function handleExportLocal(){
@@ -140,13 +150,14 @@ export function ProjectHome({repo}:{repo:string}){
     <div className="project-identity">
       <span className="eyebrow">Repository Workspace</span>
       <h2>{repo}</h2>
-      <p>Universal verification platform · Python / pytest execution environment</p>
+      <p>Python · pytest</p>
     </div>
     
     <ProjectNavigation repo={repo} active="overview"/>
 
-    {loading&&<p role="status">Loading repository telemetry…</p>}
+    {loading&&<p role="status">Loading project…</p>}
     {actionBusy&&<p className="progress" role="status">{actionBusy}</p>}
+    <JobProgress job={job}/>
     {actionMessage&&<div className="notice" style={{color:'#166534',background:'rgba(22,101,52,0.08)',padding:'12px 16px',borderRadius:'6px',margin:'14px 0',display:'flex',justifyContent:'space-between',alignItems:'center'}}>
       <span>{actionMessage}</span>
       {prUrl&&<a className="button secondary" href={prUrl} target="_blank" rel="noreferrer" style={{fontWeight:700}}>Open PR on GitHub ↗</a>}
@@ -169,15 +180,15 @@ export function ProjectHome({repo}:{repo:string}){
       <article className="surface" style={{padding:'14px',borderRadius:'8px',border:'1px solid var(--border)',textAlign:'center'}}>
         <p style={{margin:0,fontSize:'12px',color:'var(--muted)',textTransform:'uppercase',letterSpacing:'0.5px'}}>Test Health</p>
         <strong style={{fontSize:'24px',display:'block',marginTop:'4px',color:hasFailures?'#991b1b':'#166534'}}>
-          {latestRun?`${passRate}% Pass Rate`:'No Runs'}
+          {latestRun?`${passRate}% passed`:'No runs yet'}
         </strong>
         <span style={{fontSize:'12px',color:'var(--muted)'}}>
-          {latestRun?statusText(latestRun.status).toUpperCase():'Awaiting baseline'}
+          {latestRun?statusText(latestRun.status):'Generate and approve tests to start'}
         </span>
       </article>
 
       <article className="surface" style={{padding:'14px',borderRadius:'8px',border:'1px solid var(--border)',textAlign:'center'}}>
-        <p style={{margin:0,fontSize:'12px',color:'var(--muted)',textTransform:'uppercase',letterSpacing:'0.5px'}}>Verified Cases</p>
+        <p style={{margin:0,fontSize:'12px',color:'var(--muted)',textTransform:'uppercase',letterSpacing:'0.5px'}}>Passing cases</p>
         <strong style={{fontSize:'24px',display:'block',marginTop:'4px'}}>
           {totalVerified}
         </strong>
@@ -187,22 +198,22 @@ export function ProjectHome({repo}:{repo:string}){
       </article>
 
       <article className="surface" style={{padding:'14px',borderRadius:'8px',border:'1px solid var(--border)',textAlign:'center'}}>
-        <p style={{margin:0,fontSize:'12px',color:'var(--muted)',textTransform:'uppercase',letterSpacing:'0.5px'}}>Coverage Baseline</p>
+        <p style={{margin:0,fontSize:'12px',color:'var(--muted)',textTransform:'uppercase',letterSpacing:'0.5px'}}>Line coverage</p>
         <strong style={{fontSize:'24px',display:'block',marginTop:'4px'}}>
-          {targets.length?`${targets.length} Modules`:'Scanning'}
+          {latestRun?.coverage?latestRun.coverage.percent_covered_display+'%':'—'}
         </strong>
         <span style={{fontSize:'12px',color:'var(--muted)'}}>
-          Candidate target sources
+          {latestRun?.coverage?`${latestRun.coverage.covered_lines}/${latestRun.coverage.num_statements} statements · latest run`:`${targets.length} eligible modules`}
         </span>
       </article>
 
       <article className="surface" style={{padding:'14px',borderRadius:'8px',border:'1px solid var(--border)',textAlign:'center'}}>
         <p style={{margin:0,fontSize:'12px',color:'var(--muted)',textTransform:'uppercase',letterSpacing:'0.5px'}}>Runtime Engine</p>
         <strong style={{fontSize:'22px',display:'block',marginTop:'4px',color:'#166534'}}>
-          {profile?.environment?.target==='docker-linux'?'Docker Container':'Local Python'}
+          {!profile?.environment?'Not prepared':profile.environment.target==='docker-linux'?'Docker container':'Isolated virtualenv'}
         </strong>
         <span style={{fontSize:'12px',color:'var(--muted)'}}>
-          {profile?.environment?.target==='docker-linux'?'Isolated container':'Zero-Docker pytest runner'}
+          {!profile?.environment?'Prepared on first run':profile.environment.target==='docker-linux'?'Sandboxed, no network':'Dependencies isolated · not a security sandbox'}
         </span>
       </article>
     </section>
@@ -210,20 +221,24 @@ export function ProjectHome({repo}:{repo:string}){
     <section className="surface" style={{padding:'18px',marginBottom:'18px',border:'1px solid var(--border)'}}>
       <div className="section-heading">
         <div>
-          <p className="eyebrow">Execution control</p>
-          <h2 style={{margin:0}}>Autonomous Test Pipeline</h2>
+          <p className="eyebrow">Test workflow</p>
+          <h2 style={{margin:0}}>Generate, review, then run</h2>
         </div>
-        <span className="badge" style={{background:'rgba(22,101,52,0.1)',color:'#166534',fontWeight:600}}>
-          {profile?.environment?.target==='docker-linux'?'Docker Sandbox':'Local Host Python / pytest'}
-        </span>
+        <ModelSelector/>
       </div>
-      <p style={{margin:'8px 0 16px 0',color:'var(--muted)'}}>
-        Scans source tree, synthesizes unit and integration tests across project modules, and executes them with full assertion verification.
-      </p>
+      <ol style={{margin:'10px 0 16px 18px',color:'var(--muted)',lineHeight:1.7}}>
+        <li><strong>Generate drafts</strong> · prepares an isolated environment and writes tests for every eligible module.</li>
+        <li><strong>Review &amp; approve</strong> · check each assertion against the intended behaviour; edit where needed.</li>
+        <li><strong>Run</strong> · the exact approved tests execute with per-case evidence and line coverage.</li>
+      </ol>
+      {drafts.length>0&&<div className="notice" style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:'12px',flexWrap:'wrap',marginBottom:'14px'}}>
+        <span><strong>{drafts.length} draft suite{drafts.length>1?'s':''} awaiting review.</strong> Generated tests never run until an engineer approves them.</span>
+        <a className="button" href={'#execution/'+drafts[drafts.length-1].origin_profile_id+'/generate/'+drafts[drafts.length-1].id}>Review latest draft →</a>
+      </div>}
       
       <div className="action-group" style={{display:'flex',flexWrap:'wrap',gap:'8px'}}>
-        <button className="button" disabled={!!actionBusy} onClick={handleAutoPipeline} style={{fontWeight:700,fontSize:'14px',padding:'10px 20px'}}>
-          Run Full Automated Pipeline
+        <button className="button" disabled={!!actionBusy||!!job} onClick={handleAutoPipeline} style={{fontWeight:700,fontSize:'14px',padding:'10px 20px'}}>
+          {profile?.environment?'Generate draft tests':'Prepare environment & generate draft tests'}
         </button>
         {latestRun?.suite_id&&!repo.startsWith('local/')&&<button className="button secondary" disabled={!!actionBusy} onClick={handlePushGitHub}>
           Push Tests to GitHub (PR)
@@ -232,10 +247,10 @@ export function ProjectHome({repo}:{repo:string}){
           Export Tests to Project Folder
         </button>}
         {profile&&<a className="button secondary" href={'#execution/'+profile.id}>
-          Open Test Inspector →
+          Environment &amp; runs →
         </a>}
         {profile&&<a className="button secondary" href={'#execution/'+profile.id+'/generate'}>
-          Custom Test Designer
+          Choose modules manually
         </a>}
       </div>
     </section>
@@ -243,13 +258,13 @@ export function ProjectHome({repo}:{repo:string}){
     {targets.length>0&&<section className="surface" style={{padding:'18px',marginBottom:'18px',border:'1px solid var(--border)'}}>
       <div className="section-heading">
         <div>
-          <p className="eyebrow">Static AST Analysis</p>
-          <h2 style={{margin:0}}>Candidate Project Modules</h2>
+          <p className="eyebrow">Source analysis · no code executed</p>
+          <h2 style={{margin:0}}>Modules eligible for test generation</h2>
         </div>
         <span>{targets.length} eligible modules</span>
       </div>
       <p style={{margin:'6px 0 14px 0',color:'var(--muted)'}}>
-        Source modules identified for test synthesis, behavioral assertions, and coverage tracking.
+        Each module is generated separately so large projects stay within the model's limits.
       </p>
 
       <div style={{overflowX:'auto'}}>
@@ -267,13 +282,11 @@ export function ProjectHome({repo}:{repo:string}){
               <td style={{padding:'12px 8px',fontWeight:600,fontFamily:'monospace'}}>{target.id}</td>
               <td style={{padding:'12px 8px',color:'var(--muted)'}}>{target.description||target.label}</td>
               <td style={{padding:'12px 8px'}}>
-                <span className="badge" style={{background:'rgba(22,101,52,0.1)',color:'#166534',fontWeight:600}}>
-                  Active Candidate
-                </span>
+                <span className="badge">Eligible</span>
               </td>
               <td style={{padding:'12px 8px',textAlign:'right'}}>
                 {profile&&<a className="button secondary" style={{padding:'4px 10px',fontSize:'12px'}} href={'#execution/'+profile.id+'/generate'}>
-                  Target in designer →
+                  Generate for this module →
                 </a>}
               </td>
             </tr>)}
@@ -285,19 +298,13 @@ export function ProjectHome({repo}:{repo:string}){
     {latestRun&&latestRun.tests&&latestRun.tests.length>0&&(()=>{
       const allTests = latestRun.tests
       function getTestModule(id: string): string {
-        const file = id.split('::')[0] || ''
-        const testName = id.split('::').pop() || id
+        const file = (id.split('::')[0] || '').split('/').pop() || ''
+        if (!file.startsWith('test_tracefold_')) return 'Existing project tests'
         for (const target of targets) {
           const stem = target.id.replace(/\.py$/, '').replace(/[\/\\]/g, '_')
-          if (file.includes(stem)) return target.id
-          if (testName.toLowerCase().includes(stem.toLowerCase())) return target.id
+          if (file.startsWith('test_tracefold_' + stem + '_')) return target.id
         }
-        if (testName.includes('sm_') || testName.includes('state_machine')) return 'state_machine.py'
-        if (testName.includes('daq_') || testName.includes('sample') || testName.includes('door') || testName.includes('overlap') || testName.includes('power')) return 'daq_handler.py'
-        if (testName.includes('ew_') || testName.includes('excel') || testName.includes('workbook')) return 'excel_writer.py'
-        if (testName.includes('main') || testName.includes('gui') || testName.includes('button') || testName.includes('dialog')) return 'main.py'
-        if (testName.includes('config') || testName.includes('voltage') || testName.includes('threshold')) return 'config.py'
-        return 'General'
+        return 'Generated tests'
       }
 
       const moduleGroups = new Map<string, { total: number; passed: number }>()
@@ -311,7 +318,7 @@ export function ProjectHome({repo}:{repo:string}){
 
       const filtered = allTests.filter(t => {
         if (testFilter === 'passed' && t.status !== 'passed') return false
-        if (testFilter === 'failed' && t.status !== 'failed') return false
+        if (testFilter === 'failed' && !['failed','error'].includes(t.status)) return false
         if (categoryFilter !== 'all' && getTestModule(t.id) !== categoryFilter) return false
         return true
       })
@@ -321,7 +328,7 @@ export function ProjectHome({repo}:{repo:string}){
           <div>
             <p className="eyebrow">Execution Evidence</p>
             <div style={{display:'flex',alignItems:'center',gap:'10px',flexWrap:'wrap'}}>
-              <h2 style={{margin:0}}>Generated Behavioral Test Cases ({allTests.length} Total)</h2>
+              <h2 style={{margin:0}}>Latest run · {allTests.length} test cases</h2>
               {latestRun.coverage && (
                 <span className="badge" style={{background:'rgba(22,101,52,0.12)',color:'#166534',fontWeight:700,fontSize:'12px',padding:'3px 8px',borderRadius:'4px'}}>
                   {latestRun.coverage.percent_covered_display}% Code Coverage ({latestRun.coverage.covered_lines}/{latestRun.coverage.num_statements} Lines)
@@ -329,7 +336,7 @@ export function ProjectHome({repo}:{repo:string}){
               )}
             </div>
             <p style={{margin:'4px 0 0 0',color:'var(--muted)',fontSize:'13px'}}>
-              Multi-Layer Testing (Unit & Logic, Boundary Attacks, Stateful Workflows) executed with real-time coverage.
+              A failure means the code and the approved expectation disagree. Decide which one is wrong before changing either.
             </p>
           </div>
           <div style={{display:'flex',gap:'8px'}}>
@@ -340,7 +347,7 @@ export function ProjectHome({repo}:{repo:string}){
               Passed ({latestSummary?.passed||0})
             </button>
             <button className={`button ${testFilter==='failed'?'':'secondary'}`} style={{padding:'6px 14px',fontSize:'13px',color:'#991b1b'}} onClick={()=>setTestFilter('failed')}>
-              Failed ({latestSummary?.failed||0})
+              Failed / error ({(latestSummary?.failed||0)+((latestSummary as {error?:number}|undefined)?.error||0)})
             </button>
           </div>
         </div>
@@ -358,7 +365,7 @@ export function ProjectHome({repo}:{repo:string}){
               boxShadow: isSelected ? '0 0 0 1px #166534' : 'none'
             }} onClick={()=>setCategoryFilter(isSelected ? 'all' : modName)}>
               <span style={{fontSize:'12px',color:'var(--muted)',display:'block',fontFamily:'monospace'}}>
-                📁 {modName}
+                {modName}
               </span>
               <strong style={{fontSize:'15px',display:'block',margin:'4px 0'}}>
                 {stats.passed} / {stats.total} Passed
@@ -395,7 +402,7 @@ export function ProjectHome({repo}:{repo:string}){
                 
                 // Parse clean failure line vs full traceback
                 let summaryLine = test.detail
-                if (test.status === 'failed') {
+                if (test.status === 'failed' || test.status === 'error') {
                   const lines = test.detail.split('\n').map(l=>l.trim()).filter(Boolean)
                   const errMatch = lines.slice().reverse().find(l=>l.startsWith('E ') || l.includes('AssertionError') || l.includes('KeyError') || l.includes('TypeError'))
                   summaryLine = errMatch ? errMatch.replace(/^E\s+/, '') : (lines[lines.length-1] || 'Assertion check failed.')
@@ -410,8 +417,8 @@ export function ProjectHome({repo}:{repo:string}){
                   </td>
                   <td style={{padding:'12px 8px'}}>
                     <span className="badge" style={{
-                      background: test.status==='passed'?'rgba(22,101,52,0.1)':'rgba(153,27,27,0.1)',
-                      color: test.status==='passed'?'#166534':'#991b1b',
+                      background: test.status==='passed'?'rgba(22,101,52,0.1)':test.status==='skipped'?'rgba(100,116,139,0.12)':'rgba(153,27,27,0.1)',
+                      color: test.status==='passed'?'#166534':test.status==='skipped'?'#475569':'#991b1b',
                       fontWeight: 700
                     }}>
                       {test.status.toUpperCase()}
@@ -422,9 +429,9 @@ export function ProjectHome({repo}:{repo:string}){
                   </td>
                   <td style={{padding:'12px 8px'}}>
                     <div style={{color: test.status==='passed'?'#166534':'#991b1b',fontWeight:600}}>
-                      {test.status==='passed' ? 'Assertions verified successfully.' : summaryLine}
+                      {test.status==='passed' ? 'Assertions passed.' : summaryLine}
                     </div>
-                    {test.status==='failed'&&<details style={{marginTop:'6px'}}>
+                    {test.status!=='passed'&&test.detail&&<details style={{marginTop:'6px'}}>
                       <summary style={{cursor:'pointer',fontSize:'12px',color:'var(--muted)'}}>View full pytest traceback ▾</summary>
                       <pre style={{background:'#0f172a',color:'#f8fafc',padding:'10px 12px',borderRadius:'6px',fontSize:'12px',overflowX:'auto',margin:'6px 0',lineHeight:1.4}}>
                         {test.detail}

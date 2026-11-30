@@ -1,0 +1,226 @@
+"""Quality steps around generated tests: trial execution, repair of broken tests,
+plain-language failure triage and engineer review edits.
+
+Separation of concerns: a *broken* test crashes in its own code (wrong import,
+wrong call signature, bad mock) and says nothing about the product, so it is
+repaired or removed automatically. A *disagreeing* test runs correctly but its
+expectation differs from what the code does; only a person can decide which side
+is wrong, so it is kept, explained, and left for review.
+"""
+import ast
+import json
+from pathlib import PurePosixPath
+import re
+from time import monotonic
+from urllib.error import URLError
+from urllib.request import ProxyHandler, Request, build_opener
+
+from pydantic import BaseModel, ConfigDict, Field
+
+import model_settings
+from execution_core.contracts import ProviderError, report
+
+MAX_REPAIR_ROUNDS = 2
+LOCATION = re.compile(r'^([^\s:][^:\n]*?\.py):(\d+): ([A-Za-z_][\w.]*)', re.M)
+ASSERTION_LIKE = {'AssertionError', 'Failed'}  # 'Failed' covers pytest.raises "DID NOT RAISE"
+
+
+def model_call(schema, messages, seconds, num_predict=8192, role='test_model', think=False):
+    """One structured call to the company model; raises ProviderError on transport failure."""
+    payload = {'model': model_settings.model(role), 'stream': False, 'think': think, 'format': schema.model_json_schema(),
+               'options': {'temperature': 0, 'num_ctx': 32768, 'num_predict': num_predict}, 'keep_alive': '5m', 'messages': messages}
+    request = Request(model_settings.base_url() + '/api/chat', data=json.dumps(payload).encode(), headers={'Content-Type': 'application/json'})
+    last = None
+    for attempt in range(2):
+        try:
+            with build_opener(ProxyHandler({})).open(request, timeout=max(10, seconds)) as response:
+                raw = response.read(600001)
+            break
+        except (URLError, OSError, TimeoutError) as failure:  # the shared server occasionally resets connections
+            last = failure
+    else:
+        raise ProviderError('The company model could not be reached. Saved work is unchanged; retry shortly.') from last
+    if len(raw) > 600000:
+        raise ValueError('Model response exceeded the size limit.')
+    data = json.loads(raw)
+    if not data.get('done') or data.get('done_reason') == 'length':
+        raise ValueError('Model response was truncated.')
+    return schema.model_validate_json(data['message']['content'])
+
+
+def failure_summary(detail):
+    lines = [line.strip() for line in (detail or '').splitlines() if line.strip()]
+    for line in reversed(lines):
+        if line.startswith('E '):
+            return line[2:].strip()[:300]
+    return (lines[-1] if lines else 'No diagnostic was recorded.')[:300]
+
+
+def test_side_failure(status, detail, test_path):
+    """True when the test crashed in its own code rather than disagreeing with the product."""
+    if status == 'error':
+        return True
+    if status != 'failed':
+        return False
+    found = LOCATION.findall(detail or '')
+    if not found:
+        return False
+    file, _, exception = found[-1]
+    if exception.split('.')[-1] in ASSERTION_LIKE:
+        return False
+    return PurePosixPath(file.replace('\\', '/')).name == PurePosixPath(test_path).name
+
+
+def remove_tests(code, names):
+    """Delete whole test functions (with decorators) by name, leaving the rest of the file untouched."""
+    tree = ast.parse(code)
+    lines = code.splitlines(keepends=True)
+    spans = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
+            start = min([node.lineno] + [d.lineno for d in node.decorator_list]) - 1
+            spans.append((start, node.end_lineno))
+    for start, end in sorted(spans, reverse=True):
+        del lines[start:end]
+    return ''.join(lines)
+
+
+def test_names(code):
+    return [node.name for node in ast.parse(code).body if isinstance(node, ast.FunctionDef) and node.name.startswith('test_')]
+
+
+class Verdict(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    test: str = Field(max_length=200)
+    # Reasoning fields come first so the decision follows from stated evidence.
+    test_expects: str = Field(min_length=1, max_length=400)
+    code_does: str = Field(min_length=1, max_length=400)
+    requirement: str = Field(min_length=1, max_length=600)
+    verdict: str = Field(pattern='^(code_bug|wrong_expectation|unclear)$')
+    confidence: str = Field(pattern='^(high|medium|low)$')
+    explanation: str = Field(min_length=1, max_length=700)
+
+
+class Triage(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    items: list[Verdict]
+
+
+TRIAGE_PROMPT = (
+    'You review failing automated tests for an engineer who may not be a programmer. For every failure, work in this order. '
+    'test_expects: the exact sequence of steps the test performs and the outcome it asserts. '
+    'code_does: what the product code actually does for that same sequence (trace it in the source). '
+    'execution_trace, when present, records what every step of the test really returned and the object state before each line. '
+    'It is ground truth: trust it over comments or variable names in the test (a comment saying "turns heater on" may be wrong). '
+    'requirement: quote the sentence(s) from the documentation, docstrings or comments that govern this exact sequence, '
+    'or write "none found". Pay attention to conditions such as "until", "unless", "only when", and to the order of steps. '
+    'verdict: "code_bug" ONLY if the quoted requirement, applied to the exact sequence, demands the outcome the test asserts and the code does otherwise. '
+    '"wrong_expectation" if the requirement (or the code\'s evident design when none is found) allows what the code does, if the test performs '
+    'steps the requirement does not describe, or if the test invents API or values. "unclear" if no requirement governs the sequence and intent is ambiguous. '
+    'confidence: "high" only when a quoted requirement decides it unambiguously. '
+    'explanation: two or three plain-language sentences without code jargon for the person: what was checked, what happened, which side is '
+    'likely wrong and what to do next. Use the exact test names given. Return schema-valid JSON.')
+
+
+def triage(source_context, files, failures, seconds, traces=None):
+    """Classify failures; failures is a list of {'test','path','detail'}; traces maps 'path::test' to step facts."""
+    traces = traces or {}
+    if not failures:
+        return {'items': []}
+    by_path = {}
+    for item in failures:
+        by_path.setdefault(item['path'], []).append(item)
+    items = []
+    started = monotonic()
+    for index, (path, group) in enumerate(by_path.items()):
+        report('triage', f'Analysing {len(group)} failing test(s) in {path.split("/")[-1]}…', index, len(by_path))
+        content = next((f['content'] for f in files if f['path'] == path), '')
+        payload = {'test_file': {'path': path, 'source': content[:60000]}, 'product_sources': source_context,
+                   'failures': [{'test': f['test'], 'diagnostic': (f['detail'] or '')[-3000:],
+                                 'execution_trace': traces.get(f['path'] + '::' + f['test'], 'not available')[:6000]} for f in group]}
+        messages = [{'role': 'system', 'content': TRIAGE_PROMPT}, {'role': 'user', 'content': json.dumps(payload)}]
+        try:
+            result = model_call(Triage, messages, 240 - (monotonic() - started) // 4, num_predict=4096, role='triage_model')
+        except (ValueError, KeyError, TypeError):
+            result = Triage(items=[])
+        known = {f['test'] for f in group}
+        seen = set()
+        for verdict in result.items:
+            if verdict.test in known and verdict.test not in seen:
+                seen.add(verdict.test)
+                items.append({**verdict.model_dump(), 'path': path})
+        for missing in known - seen:
+            items.append({'test': missing, 'path': path, 'verdict': 'unclear', 'confidence': 'low',
+                          'explanation': 'The analysis did not return a verdict for this test. Read the failure detail and decide manually.'})
+    return {'items': items, 'model': model_settings.model('triage_model')}
+
+
+def source_context_for(catalog_modules, code, limit=60000):
+    """Product modules imported by a test file, bounded for the model context."""
+    imported = set()
+    for node in ast.walk(ast.parse(code)):
+        if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            imported.add(node.module)
+        elif isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+    sources, size = [], 0
+    for name, module in catalog_modules.items():
+        if name in imported and size + len(module['source']) <= limit:
+            sources.append({'path': module['id'], 'source': module['source']})
+            size += len(module['source'])
+    return sources
+
+
+def self_check(path, code, trial, repair, catalog_modules, policy, tracer=None):
+    """Run a generated file, repair tests that crash in their own code, drop what cannot be repaired,
+    and explain the remaining disagreements. Returns (code, record) or raises ProviderError."""
+    record = {'path': path, 'rounds': 0, 'repaired': [], 'dropped': [], 'preview': {}}
+    ever_broken = set()
+    for round_number in range(MAX_REPAIR_ROUNDS + 1):
+        report('self-check', f'Running the draft of {path.split("/")[-1]} against your code (check {round_number + 1})…')
+        outcome = trial([{'path': path, 'content': code}])
+        broken = {name: result['detail'] for name, result in outcome['results'].items()
+                  if test_side_failure(result['status'], result['detail'], path)}
+        if outcome['collection_error']:
+            broken = {'__file__': outcome['collection_error']}
+        if not broken:
+            break
+        ever_broken.update(name for name in broken if name != '__file__')
+        if round_number == MAX_REPAIR_ROUNDS:
+            if '__file__' in broken:
+                raise ProviderError('The generated file could not be loaded after repair: ' + failure_summary(broken['__file__']))
+            record['dropped'] = [{'test': name, 'reason': failure_summary(detail)} for name, detail in broken.items()]
+            code = remove_tests(code, set(broken))
+            if not test_names(code):
+                raise ProviderError('Every generated test crashed in its own code; none were kept.')
+            outcome = trial([{'path': path, 'content': code}])
+            break
+        record['rounds'] = round_number + 1
+        report('repair', f'Repairing {len(broken)} broken test(s) in {path.split("/")[-1]}…')
+        code = repair(code, broken)
+    record['repaired'] = sorted(ever_broken - {item['test'] for item in record['dropped']})
+    failing = []
+    for name, result in outcome['results'].items():
+        record['preview'][name] = {'status': result['status'], 'summary': failure_summary(result['detail']) if result['status'] != 'passed' else ''}
+        if result['status'] in ('failed', 'error'):
+            failing.append({'test': name, 'path': path, 'detail': result['detail']})
+    if failing:
+        files = [{'path': path, 'content': code}]
+        traces = tracer(files, failing) if tracer else {}
+        verdicts = triage(source_context_for(catalog_modules, code), files, failing, policy.generation_seconds, traces)
+        for verdict in verdicts['items']:
+            record['preview'][verdict['test']].update({key: verdict[key] for key in ('verdict', 'confidence', 'explanation')})
+    return code, record
+
+
+REPAIR_INSTRUCTION = (
+    'Some tests in your file crash in their own code, so they say nothing about the product. Typical causes: an import or '
+    'name that does not exist, calling the API with the wrong signature, misconfigured mocks. Fix ONLY the listed tests using the '
+    'real API shown in the sources. Keep every other test byte-for-byte identical. Never weaken or change an expected value just '
+    'to make a test pass; if the intended behaviour cannot be tested correctly, remove that test and its scenario. '
+    'Return the complete file in the same JSON schema.')
+
+CORRECTION_INSTRUCTION = (
+    'An engineer reviewed the behaviour statements and corrected some expectations. Rewrite ONLY the listed tests so they verify '
+    'the corrected behaviour, update their scenario descriptions to match, and keep every other test byte-for-byte identical. '
+    'Return the complete file in the same JSON schema.')

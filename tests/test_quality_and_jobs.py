@@ -1,0 +1,158 @@
+"""Self-check of drafts, review edits, failure triage plumbing and background jobs."""
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from sqlalchemy import create_engine
+
+from execution_core.contracts import Policy, ProviderError, Snapshot, report
+from execution_core.jobs import JobManager
+from providers import python_quality
+from providers.python_generation import review
+from providers.python_quality import remove_tests, self_check, test_side_failure
+
+CODE = '''from app.calc import add
+
+
+def test_add_small():
+    assert add(1, 2) == 3
+
+
+@pytest_mark_placeholder
+def test_add_broken():
+    assert add(1) == 1
+
+
+def test_add_wrong_expectation():
+    assert add(2, 2) == 5
+'''.replace('@pytest_mark_placeholder\n', '')
+
+
+class ClassificationTests(unittest.TestCase):
+    def test_crash_in_test_file_is_broken_but_assertion_is_a_disagreement(self):
+        path = 'tests/test_tracefold_calc_ab12.py'
+        self.assertTrue(test_side_failure('failed', 'E TypeError: add() missing 1 required positional argument\n\ntests/test_tracefold_calc_ab12.py:9: TypeError', path))
+        self.assertFalse(test_side_failure('failed', 'E assert 4 == 5\n\ntests/test_tracefold_calc_ab12.py:13: AssertionError', path))
+        self.assertFalse(test_side_failure('failed', 'E Failed: DID NOT RAISE <class ValueError>\n\ntests/test_tracefold_calc_ab12.py:13: Failed', path))
+        self.assertFalse(test_side_failure('failed', 'E RuntimeError: door open\n\napp/calc.py:4: RuntimeError', path))
+        self.assertTrue(test_side_failure('error', 'fixture not found', path))
+
+    def test_remove_tests_keeps_the_rest_of_the_file(self):
+        result = remove_tests(CODE, {'test_add_broken'})
+        self.assertNotIn('test_add_broken', result)
+        self.assertIn('def test_add_small', result)
+        self.assertIn('def test_add_wrong_expectation', result)
+        compile(result, 'x', 'exec')
+
+
+class SelfCheckTests(unittest.TestCase):
+    path = 'tests/test_tracefold_calc_ab12.py'
+
+    def outcome(self, code):
+        results = {'test_add_small': {'status': 'passed', 'detail': ''}}
+        if 'def test_add_broken' in code:
+            results['test_add_broken'] = {'status': 'failed', 'detail': f'E TypeError: missing argument\n\n{self.path}:9: TypeError'}
+        if 'def test_add_fixed' in code:
+            results['test_add_fixed'] = {'status': 'passed', 'detail': ''}
+        results['test_add_wrong_expectation'] = {'status': 'failed', 'detail': f'E assert 4 == 5\n\n{self.path}:13: AssertionError'}
+        return {'results': results, 'collection_error': None}
+
+    def test_broken_tests_are_repaired_and_disagreements_are_explained(self):
+        repaired_code = CODE.replace('def test_add_broken():\n    assert add(1) == 1', 'def test_add_fixed():\n    assert add(1, 0) == 1')
+        verdict = {'items': [{'test': 'test_add_wrong_expectation', 'path': self.path, 'verdict': 'wrong_expectation',
+                              'confidence': 'high', 'explanation': '2 + 2 is 4; the test expected 5.'}]}
+        with patch.object(python_quality, 'triage', return_value=verdict) as triage:
+            code, record = self_check(self.path, CODE, lambda files: self.outcome(files[0]['content']),
+                                      lambda current, broken: repaired_code, {}, Policy())
+        self.assertIn('test_add_fixed', code)
+        self.assertEqual(record['rounds'], 1)
+        self.assertEqual(record['repaired'], ['test_add_broken'])
+        self.assertEqual(record['dropped'], [])
+        self.assertEqual(record['preview']['test_add_wrong_expectation']['verdict'], 'wrong_expectation')
+        self.assertEqual(triage.call_count, 1)
+
+    def test_unrepairable_tests_are_dropped_not_shipped(self):
+        with patch.object(python_quality, 'model_call', side_effect=ValueError('invalid model output')):
+            code, record = self_check(self.path, CODE, lambda files: self.outcome(files[0]['content']),
+                                      lambda current, broken: current, {}, Policy())
+        self.assertNotIn('test_add_broken', code)
+        self.assertEqual([item['test'] for item in record['dropped']], ['test_add_broken'])
+        self.assertEqual(record['preview']['test_add_wrong_expectation']['verdict'], 'unclear')
+
+    def test_file_that_never_loads_is_rejected(self):
+        with self.assertRaises(ProviderError):
+            self_check(self.path, CODE, lambda files: {'results': {}, 'collection_error': 'ImportError: no module app'},
+                       lambda current, broken: current, {}, Policy())
+
+
+class ReviewTests(unittest.TestCase):
+    def test_rejected_tests_are_removed_and_unknown_ids_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'app').mkdir()
+            (root / 'app/calc.py').write_text('def add(a, b):\n    return a + b\n')
+            snapshot = Snapshot('local/calc', 'local', root, 'h', 1)
+            path = 'test_tracefold_calc_ab12.py'
+            suite = {'id': 's', 'files': [{'path': path, 'content': CODE}],
+                     'metadata': {'scenarios': [{'name': 'test_add_small', 'description': 'When adding 1 and 2, add should return 3.'}]}}
+            result = review(snapshot, {'component_root': '.'}, {}, suite, [path + '::test_add_broken'], {}, Policy())
+            self.assertNotIn('test_add_broken', result['files'][0]['content'])
+            self.assertEqual(result['metadata']['review']['kept'], 2)
+            self.assertEqual(result['metadata']['scenarios'][0]['description'], 'When adding 1 and 2, add should return 3.')
+            with self.assertRaises(ProviderError):
+                review(snapshot, {'component_root': '.'}, {}, suite, [path + '::test_missing'], {}, Policy())
+
+
+class JobTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.engine = create_engine('sqlite:///' + str(Path(self.temp.name) / 'jobs.db'))
+
+    def tearDown(self):
+        self.engine.dispose(); self.temp.cleanup()
+
+    def test_progress_result_and_failures_are_persisted(self):
+        jobs = JobManager(self.engine, synchronous=True)
+        def work():
+            report('generate', 'Writing tests for a.py', 1, 3)
+            return {'ok': True}
+        job = jobs.submit('pipeline', 'p1', 'local/x', work, 'Generating')
+        self.assertEqual(job['state'], 'succeeded')
+        self.assertEqual(job['result'], {'ok': True})
+        failed = jobs.submit('pipeline', 'p1', 'local/x', lambda: (_ for _ in ()).throw(ProviderError('model unreachable')), 'Generating')
+        self.assertEqual((failed['state'], failed['error']), ('failed', 'model unreachable'))
+        crashed = jobs.submit('triage', 'r1', 'local/x', lambda: 1 / 0, 'Explaining')
+        self.assertEqual(crashed['state'], 'failed')
+        self.assertNotIn('ZeroDivision', crashed['error'])
+
+    def test_restart_marks_unfinished_jobs_interrupted(self):
+        jobs = JobManager(self.engine, synchronous=True)
+        with self.engine.begin() as connection:
+            connection.execute(jobs.jobs.insert().values(id='j', kind='pipeline', subject='p', repo='local/x', state='running',
+                                                         payload={'label': 'x', 'created_at': '2026-01-01'}))
+        restarted = JobManager(self.engine, synchronous=True)
+        self.assertEqual(restarted.get('j')['state'], 'interrupted')
+        self.assertEqual(restarted.list('local/x'), [])
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+
+class StepTraceTests(unittest.TestCase):
+    def test_trace_records_real_return_values_over_misleading_comments(self):
+        from providers.step_trace import as_text, trace
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'test_heater_trace.py'
+            path.write_text(
+                'class Heater:\n'
+                '    def __init__(self):\n        self.on = False\n'
+                '    def update(self, temp):\n        self.on = temp < 98\n        return self.on\n\n'
+                'def test_band():\n'
+                '    h = Heater()\n'
+                '    h.update(98)  # turns the heater on\n'
+                '    assert h.on is True\n')
+            text = as_text(trace(str(path), 'test_heater_trace', 'test_band'))
+        self.assertIn('`h.update(98)  # turns the heater on` returned False', text)
+        self.assertIn('outcome: AssertionError', text)
