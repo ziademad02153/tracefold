@@ -219,8 +219,7 @@ export function ProjectHome({repo}:{repo:string}){
         </fieldset>
         <div className="test-types" aria-label="Types of testing included">
           <span className="test-types-title">Included:</span>
-          {[['White-box','built by reading your code'],['Black-box','checks the documented behaviour, not the code'],['Grey-box','both together'],
-            ['Unit','each function on its own'],['Integration','parts working together'],['API','requests and responses (web/API projects)'],
+          {[['Unit','each function on its own'],['Integration','parts working together'],['API','requests and responses (web/API projects)'],
             ['Boundary / Edge cases','values exactly at the limits'],['Negative','wrong or missing input is rejected'],['Fault injection','simulated failures: lost sensor, missing file, no network'],
             ['Regression','the same tests re-check every change'],['Smoke','the program loads and starts'],['Mutation','Protection score: planted mistakes the tests must catch']].map(([t,h])=><span key={t} className="type-chip" title={h}>✓ {t}</span>)}
           {chosenDepth==='thorough'&&<span className="type-chip extra" title="extra tests for code the first tests did not reach">✓ Coverage gaps</span>}
