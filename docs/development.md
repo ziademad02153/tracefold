@@ -53,7 +53,6 @@ The app reads process variables, not automatically loaded .env files. The model 
 npm run build
 npm run test:ui
 .venv\Scripts\python.exe scripts/check_documentation.py
-.venv\Scripts\python.exe scripts/check_validation_evidence.py
 git diff --check
 ```
 
@@ -72,9 +71,8 @@ Eight tests depend on Docker readiness. Start Docker and build the bootstrap bef
 - Existing installations with root tracefold.db or .tracefold/snapshots retain those legacy locations until explicitly migrated, so an update cannot silently replace saved work with an empty database. Stop the backend before moving the database and snapshots together, verify integrity, then restart. Do not delete snapshots referenced by reports.
 - The local E:\Tracefold checkout was migrated to E:\Tracefold-data. Its reviewed database and 93 snapshot files retained their hashes. Temporary UI review output was archived under E:\Tracefold-data\review-output rather than included in source. Historical validation records describe their original artifact locations.
 - .venv/, node_modules/, dist/, Python bytecode and Docker images are dependencies/build caches, not imported project source. Editor settings hide generated folders without deleting required libraries.
-- Static reviewed capsules live under docs/validation/evidence/ with an integrity manifest; never redirect runtime storage there.
-- README artwork source is scripts/render_readme_assets.py; vendor icon licensing remains under docs/assets/icons/.
+- README screenshots and diagrams live in docs/images/. Screenshots use the bundled demo project only, never company code.
 
 ## Documentation changes
 
-Update the authoritative topic in [the index](README.md). Historical archive commands describe their original layouts; do not copy them over this guide. Correct relative links when moving a document. Evidence JSON uses enforced LF endings for portable exact-byte hashes. Preserve versioned historical content unless a separately reviewed sanitization is necessary.
+Update the authoritative topic in [the index](README.md) and correct relative links when moving a document. `scripts/check_documentation.py` reports broken local links.

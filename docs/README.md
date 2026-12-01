@@ -1,26 +1,25 @@
 # Engineering documentation
 
-The root [README](../README.md) presents the product. This directory contains its engineering references. Each topic has one authoritative entry; archived records are historical evidence, not competing specifications.
+The root [README](../README.md) explains what Tracefold is and how to use it. This folder holds the engineering references.
 
-| Topic | Authoritative reference | Owns |
-|---|---|---|
-| Product | [Product definition](product/overview.md) | Terminology, navigation, implemented support and acceptance boundary |
-| Architecture | [Architecture](architecture/overview.md) | As-built boundaries, data flow, runtime design and open constraints |
-| Delivery direction | [Roadmap](roadmap.md) | Company gate, operational gate and all language/target expansion |
-| Verification | [Validation](validation/README.md) | Consolidated acceptance record, evidence classification and integrity manifest |
-| Development | [Developer guide](development.md) | Setup, commands, test discovery and local operation |
-| Contribution | [Contribution guide](../CONTRIBUTING.md) | Change boundaries, review expectations and licensing/release policy |
+| Topic | Reference |
+|---|---|
+| How the code is organised | [Architecture](architecture/overview.md) |
+| Setup, commands and configuration | [Developer guide](development.md) |
+| What comes next (embedded and beyond) | [Roadmap](roadmap.md) |
+| Measured results on real projects | [Validation](validation/README.md) |
+| How to contribute | [Contribution guide](../CONTRIBUTING.md) |
 
-## Repository boundaries
+## Repository layout
 
-- `src/`, `execution_core/`, `providers/`, `runner/` and the application modules contain implementation.
-- `tests/` contains automated regressions. Root `test_runner.py` is a runtime module imported by the application, not a discovered test suite.
-- `docs/assets/` contains README artwork and attributed technology icons.
-- `docs/validation/evidence/` contains reviewed, static validation capsules. It is not a runtime storage directory.
-- Runtime database/snapshots live outside source for new installations; this checkout uses E:\Tracefold-data. Legacy `.tracefold/` and root tracefold.db remain ignored/compatible until migration. Dependencies and build output are not application source. Prepared environments live in Docker.
+| Path | Contents |
+|---|---|
+| `src/` | React + TypeScript web interface |
+| `app.py`, `execution_api.py` | FastAPI application and HTTP endpoints |
+| `execution_core/` | Provider-neutral lifecycle: profiles, approval, runs, background jobs |
+| `providers/` | Language providers (Python today; embedded next) |
+| `examples/demo-oven/` | Small demo project used by the in-app walkthrough |
+| `tests/` | Backend regressions (`tests/ui/` holds the browser checks) |
+| `docs/images/` | README screenshots and diagrams |
 
-## Historical records
-
-[Archive](archive/README.md) preserves earlier plans, audits, sprint notes and milestone reports for provenance. Their headers mark them as historical. Use the references above for decisions and executable commands.
-
-Documentation changes should update the topic owner rather than introduce another root specification or parallel roadmap.
+Runtime data (database, source snapshots, prepared environments) lives outside the checkout, in the application data folder.

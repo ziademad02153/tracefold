@@ -1,6 +1,6 @@
 # Contributing to Tracefold
 
-Start with [the engineering index](docs/README.md) and [developer guide](docs/development.md). The root README describes the product; implementation support is defined in the product reference, not inferred from logos.
+Start with [the engineering index](docs/README.md) and [developer guide](docs/development.md). The root README describes the product; what is supported today is listed in its "Supported today" section.
 
 ## Changes
 
@@ -12,11 +12,11 @@ Start with [the engineering index](docs/README.md) and [developer guide](docs/de
 
 ## Evidence and sensitive data
 
-Do not commit credentials, company source snapshots, live databases or unreviewed run artifacts. Use synthetic/public fixtures in tests. Static acceptance capsules require deliberate review, provenance and a manifest update. A limited regex scan does not establish absence of all sensitive data.
+Do not commit credentials, company source snapshots, live databases or unreviewed run artifacts. Use synthetic/public fixtures in tests. A limited regex scan does not establish absence of all sensitive data.
 
 ## Licensing
 
-A project-wide license has not been selected by the owner. Do not add MIT, Apache or another grant merely to decorate the repository. Confirm ownership and contribution terms before distributing code or accepting external contributions. Devicon assets retain their independent license and attribution under docs/assets/.
+A project-wide license has not been selected by the owner. Do not add MIT, Apache or another grant merely to decorate the repository. Confirm ownership and contribution terms before distributing code or accepting external contributions.
 
 ## Releases
 

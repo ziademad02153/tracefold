@@ -1,172 +1,163 @@
 <p align="center">
-  <img src="docs/assets/tracefold-banner.svg" width="1200" alt="Tracefold — Confidence, backed by executable evidence" />
+  <img src="docs/images/banner.svg" width="100%" alt="Tracefold: AI-written tests you can trust, reviewed by people and proven by running" />
 </p>
 
 <p align="center">
-  <strong>One testing workspace for Backend, AI, Web, API, Mobile and Embedded engineering.</strong>
+  <img alt="Python: available" src="https://img.shields.io/badge/Python-available-34d399?style=flat-square&logo=python&logoColor=white" />
+  <img alt="Embedded: next" src="https://img.shields.io/badge/Embedded%20C%2FC%2B%2B-next-fbbf24?style=flat-square" />
+  <img alt="AI: on-premise" src="https://img.shields.io/badge/AI-on--premise%20Ollama-00aeef?style=flat-square" />
+  <img alt="React + FastAPI" src="https://img.shields.io/badge/stack-React%20%C2%B7%20FastAPI-111827?style=flat-square" />
 </p>
 
 <p align="center">
-  <a href="#the-platform">The platform</a> ·
-  <a href="#the-experience">The experience</a> ·
-  <a href="#capabilities">Capabilities</a> ·
-  <a href="#language-and-target-profiles">Languages &amp; targets</a> ·
-  <a href="#technology">Technology</a> ·
-  <a href="#platform-design">Platform design</a>
+  <a href="#why-tracefold">Why</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#what-gets-tested">What gets tested</a> ·
+  <a href="#embedded-roadmap">Embedded roadmap</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#architecture">Architecture</a>
 </p>
 
-## The platform
+---
 
-Tracefold is an **AI-assisted testing platform** that connects project context, test design, controlled execution and verifiable results. Its product model brings the entire testing journey into a repository-backed workspace: understand the code, define the behavior, review the tests, execute them and retain the evidence.
+**Tracefold** writes tests for your project with an AI model running on your company's own server. It runs those tests itself and fixes the broken ones before you see them. Each test is then shown to you as one plain sentence to keep or remove. Once you approve, it runs them, explains every failure in plain language and gives you a ready-made fix request. After the fix, it proves the change with the **same** approved tests.
 
-The platform is organized around **projects and execution profiles**, rather than a collection of language-specific utilities. Shared concepts—snapshots, approvals, suites, runs and evidence—connect specialized language and target providers to the same developer experience.
+It is built for a company that makes home appliances, electronics and robots. **Python is fully supported today. Embedded C/C++ and hardware come next.**
 
-This overview describes the complete product scope. Engineering specifications, provider contracts and verification records are organized in [the documentation index](docs/README.md).
+## Why Tracefold
 
-### What the developer gets
+Giving a repository to a chat assistant gets you test code, but you can't be sure it's right. Tracefold is built around that gap:
 
-| Need | Tracefold's product value |
+| With a chat assistant | With Tracefold |
 |---|---|
-| Understand what is being tested | A selected component, immutable revision and declared execution profile |
-| Create meaningful tests | AI-assisted scenarios grounded in project context and expected behavior |
-| Keep control over generated code | Review, editing and explicit approval of an exact suite |
-| Determine what actually happened | Native execution outcomes, diagnostics and retained artifacts |
-| Verify a repair consistently | The same approved tests executed against the repaired revision |
-| Explain a result to another engineer | A report tied to source, test and environment identities |
+| Tests may not even run, or pass for the wrong reason | Every draft is trial-run, repaired and isolation-checked before you see it |
+| You must read code to judge the tests | Each test is one sentence: *"When the door opens, the heater turns off"* |
+| A failing test: is the code wrong or the test? | A separate judge model decides, backed by execution traces, and says why |
+| "Tests pass" says nothing about their strength | **Protection score**: mistakes are planted in your code and the tests must catch them |
+| The assistant may rewrite tests until they pass | Approved tests are locked by hash and reused unchanged to prove a fix |
+| Code is sent to an external service | The AI runs on the company's Ollama server; code never leaves the network |
 
-## The experience
-
-<p align="center">
-  <img src="docs/assets/product-workflow.svg" width="1200" alt="Six-step workflow: connect project, prepare environment, generate and approve, run tests, inspect evidence, verify repair" />
-</p>
-
-The journey begins with the project. A developer selects the revision and component, prepares the appropriate environment and establishes the existing baseline. Expected behavior guides additional tests; human review determines whether the assertions are valid. Execution produces the evidence, and repair verification reuses the approved suite.
-
-Projects without tests enter through test generation after environment preparation. A pull request is not required. Where PR-driven verification is part of a selected workflow, the change identifies the testing scope rather than defining a separate product.
-
-### A result that means something
-
-For a requirement such as “a 20% discount on 10,000 cents returns 8,000 cents,” the evidence should make the comparison explicit:
-
-| Revision | Expected | Observed | Outcome |
-|---|---:|---:|---|
-| Defective implementation | 8,000 | 12,000 | Failed assertion |
-| Repaired implementation, same approved test | 8,000 | 8,000 | Passed assertion |
-
-The test identity stays fixed. Source and environment changes remain visible. A failed assertion requires investigation of both implementation and expectation; a passed suite does not certify behavior it never exercised.
-
-## Capabilities
-
-The full product scope is grouped into connected capabilities, all organized around the same project and its execution history.
-
-### Project intelligence
-
-Repository context connects source revisions, components, modules and relevant test assets. Language/runtime profiles identify how a component is built and tested. A mixed-language repository is a collection of components with explicit execution requirements, not one undifferentiated command.
-
-### AI-assisted test design
-
-Expected behavior, source context, imports, fixtures and existing tests inform generated scenarios. The testing model covers functions, files, modules, repositories and change-focused verification. Boundary cases, exceptions and invalid inputs belong to the behavior definition rather than being guessed from syntax alone.
-
-### Review and approval
-
-Generated code remains visible to the developer. Drafts can be inspected and edited before approval. The approved suite has an independent identity so a subsequent run cannot silently substitute new assertions or regenerate expectations to match a repair.
-
-### Execution environments
-
-An execution profile declares the runtime, dependencies, build/test framework and required target environment. Preparation and execution are distinct operations. Language providers interpret the project-specific details while the shared platform owns lifecycle and result handling.
-
-### Test execution and diagnostics
-
-Existing and generated cases retain provenance. Per-case outcomes distinguish assertion failures, environment/setup problems, skipped cases and incomplete execution. Provider-native case identities and diagnostics accompany normalized results so an engineer can investigate the original failure.
-
-### Evidence and reporting
-
-A report answers: **what ran, against which source, using which tests, in which environment, and with what result?** Cases, logs, native artifacts and checksums connect the readable outcome to its execution. History preserves the context needed to reopen and discuss a result.
-
-### Repair verification
-
-Re-execution keeps the approved suite fixed while the source changes. Before/after comparison identifies changed outcomes and inventory differences. Environment changes are disclosed instead of implying that every observed improvement came exclusively from a code edit.
-
-### AI code review
-
-Change analysis identifies potential defects, their locations, impact and suggested corrections. Advisory findings and executed test evidence remain distinct: a model's explanation is not a substitute for a test result.
-
-### Verification insights
-
-The wider product scope includes measured coverage, missing-case analysis and identification of weak tests. These insights complement execution evidence; they must come from declared measurement or analysis rather than invented quality percentages.
-
-### Engineering workflow integration
-
-The complete product definition includes CI/PR verification, repository-host integration and access-controlled team operation. Permissions, job ownership, retained reports and operational controls connect testing to an engineering organization's workflow. These capabilities share the project model rather than becoming unrelated tools.
-
-## Language and target profiles
+## How it works
 
 <p align="center">
-  <img src="docs/assets/icons/python.svg" height="46" alt="Python" />&nbsp;&nbsp;
-  <img src="docs/assets/icons/csharp.svg" height="46" alt="C sharp" />&nbsp;&nbsp;
-  <img src="docs/assets/icons/java.svg" height="46" alt="Java" />&nbsp;&nbsp;
-  <img src="docs/assets/icons/javascript.svg" height="46" alt="JavaScript" />&nbsp;&nbsp;
-  <img src="docs/assets/icons/typescript.svg" height="46" alt="TypeScript" />&nbsp;&nbsp;
-  <img src="docs/assets/icons/c.svg" height="46" alt="C" />&nbsp;&nbsp;
-  <img src="docs/assets/icons/cplusplus.svg" height="46" alt="C plus plus" />&nbsp;&nbsp;
-  <img src="docs/assets/icons/kotlin.svg" height="46" alt="Kotlin" />&nbsp;&nbsp;
-  <img src="docs/assets/icons/swift.svg" height="46" alt="Swift" />&nbsp;&nbsp;
-  <img src="docs/assets/icons/dart.svg" height="46" alt="Dart" />
+  <img src="docs/images/workflow.svg" width="100%" alt="Six steps: add project, generate, review, run, understand, fix and re-check" />
 </p>
 
-Language and target profiles define the platform's breadth. Each profile pairs a language with the project's real build system, test framework and execution environment.
+Behind step 2, every draft goes through a quality pipeline. You only review tests that already work:
 
-| Profile | Engineering context | Execution contract |
+<p align="center">
+  <img src="docs/images/quality-pipeline.svg" width="100%" alt="Read code, write tests, trial run, self-repair, judge failures, protection score" />
+</p>
+
+There are two depths. **Quick** takes about 1 minute per file and is good for a first look. **Thorough** takes 2 to 4 minutes per file and adds tests for code the first round did not reach. Files that have not changed reuse their earlier tests, so a second run takes seconds. Long jobs run in the background with progress, an estimated finish time, a Stop button and a notification when done.
+
+## Screenshots
+
+**Project overview.** Pick a depth and generate tests. The included test types are listed under the choice.
+
+<p align="center"><img src="docs/images/project-overview.png" width="900" alt="Project overview with Quick/Thorough choice and test types" /></p>
+
+**Review in plain language.** Behaviours your code does not meet come first, each with the AI's verdict.
+
+<p align="center"><img src="docs/images/review.png" width="900" alt="Review page showing one behaviour that needs a decision, with an AI explanation" /></p>
+
+**Results you can act on.** You get the problems found, a one-click fix request to paste into any coding assistant, then "Check again after fixing".
+
+<p align="center"><img src="docs/images/results.png" width="900" alt="Results page with pass/fail counts, the problem found and a Copy fix request button" /></p>
+
+## What gets tested
+
+| Type | What it means here |
+|---|---|
+| **Unit** | Each function and class on its own |
+| **Integration** | Modules working together through their real imports |
+| **API** | Requests and responses for FastAPI / Flask projects |
+| **Boundary / edge cases** | Values exactly at limits, empty and extreme inputs |
+| **Negative** | Wrong or missing input is rejected the documented way |
+| **Fault injection** | Simulated failures: lost sensor, missing file, no network |
+| **Regression** | The same approved tests re-check every later change |
+| **Smoke** | The program imports and starts |
+| **Mutation** | Protection score: planted mistakes the tests must catch |
+| **Coverage gaps** *(Thorough)* | Extra tests for code the first tests did not reach |
+
+The project's **own existing tests** run as well, in the same isolated environment, so you see both side by side. Framework-aware hints cover FastAPI, Flask, Qt (pytest-qt), asyncio and command-line tools.
+
+## Proven on real projects
+
+Tracefold was run on public Python libraries using the same steps a first-time user takes ([full report](docs/validation/open-source-trials-2026-11-30.md)):
+
+| | humanize | validators |
 |---|---|---|
-| **Python** | Backend logic, libraries, AI/data-processing components | Project dependencies, internal imports, fixtures and pytest cases |
-| **C# / .NET** | Backend services and shared libraries | SDK/project references, package restore, build and framework-native tests; xUnit is the defined initial profile |
-| **Java** | Backend services and multi-module applications | JDK, module/classpath configuration, build and JUnit results; Maven is the defined initial profile |
-| **JavaScript / TypeScript** | Web applications, Node.js and shared frontend/backend logic | Project packages, build tooling and declared unit/component/browser test environments |
-| **C / C++** | Native libraries and board-independent embedded logic | Compiler, headers, linkage, target flags and native test frameworks such as GoogleTest or Unity/Ceedling |
-| **Mobile** | Android/iOS and cross-platform application components | Toolchain, application test harness and declared emulator/device requirements; language alone is insufficient |
-| **Embedded** | Firmware, hardware-independent logic and target-specific behavior | Host tests, cross-build, simulation and hardware execution are separate profiles with explicit target evidence |
-| **API services** | Service behavior and integration boundaries | API contracts, fixtures, declared dependencies/services and controlled test environments |
-| **AI systems** | Deterministic data/inference wrappers and model-dependent behavior | Separate profiles for deterministic code tests, datasets, model evaluation and accelerator requirements |
+| Project's own tests reproduced | 762 passed, 146 skipped by the project | 1,516 / 1,516 passed |
+| AI-written tests | 121 tests in about 8 min | 46 tests in about 5 min |
+| Real defects reported | `ordinal(-1)` returns `'-1th'` | `between` returns an error object instead of raising |
 
-Web, API, Mobile and Embedded are **execution domains**, not additional programming languages. Likewise, reading a file does not establish build or runtime support. Host, simulator and physical-device outcomes retain their target identities and cannot substitute for one another.
+The failure judge reached **6 / 6 correct verdicts** on injected real defects once execution traces were added ([report](docs/validation/draft-quality-2026-11-30.md)).
 
-## Technology
-
-These are the technologies used to build the application and its implemented execution foundation, separate from the product's language profiles above.
-
-| Layer | Technologies |
-|---|---|
-| **Web workspace** | <img src="docs/assets/icons/react.svg" height="27" alt="React" /> React 19 &nbsp; <img src="docs/assets/icons/typescript.svg" height="27" alt="TypeScript" /> TypeScript 5.8 &nbsp; <img src="docs/assets/icons/vite.svg" height="27" alt="Vite" /> Vite 6 |
-| **Application services** | <img src="docs/assets/icons/python.svg" height="27" alt="Python" /> Python / FastAPI / Pydantic / Uvicorn &nbsp; <img src="docs/assets/icons/fastapi.svg" height="27" alt="FastAPI" /> |
-| **Application tooling** | <img src="docs/assets/icons/nodejs.svg" height="27" alt="Node.js" /> Node.js / npm |
-| **Persistence** | <img src="docs/assets/icons/sqlite.svg" height="27" alt="SQLite" /> SQLite / SQLAlchemy &nbsp; <img src="docs/assets/icons/postgresql.svg" height="27" alt="PostgreSQL" /> PostgreSQL configuration |
-| **Execution isolation** | <img src="docs/assets/icons/docker.svg" height="27" alt="Docker" /> Docker, prepared project environments and pinned test harnesses |
-| **Local AI** | Company-hosted Ollama; `qwen3-coder:30b` by default, selectable per workspace |
-| **Source context** | Public GitHub API, immutable revisions and verified archives |
-
-## Platform design
+## Embedded roadmap
 
 <p align="center">
-  <img src="docs/assets/platform-architecture.svg" width="1200" alt="Product architecture: project workspace, shared Core, company AI, execution records and specialized language and target providers" />
+  <img src="docs/images/embedded-roadmap.svg" width="100%" alt="Roadmap: Python done, hardware simulation next, then C/C++ on the PC, then simulator and real board" />
 </p>
 
-### Shared Core
+| Step | What it brings | Done when |
+|---|---|---|
+| **2.1 Hardware simulation** | Device libraries (NI-DAQ, serial, GPIO, CAN, Modbus) are replaced by scripted fakes, so control software is tested with no device connected | A real company control app runs its tests on a laptop and a seeded control fault is caught |
+| **2.2 C / C++ on the PC** | Firmware logic built for the host with Unity / CMock or GoogleTest, fake hardware registers (fff) and gcov coverage, plus the same review and fix loop | A real firmware module is tested on the host and a repaired build passes the same tests |
+| **2.3 Simulator & real board** | Renode / QEMU runs of the real firmware image, then a lab worker that flashes, resets and reads a physical board | The same approved suite runs on simulator and hardware, with the results kept apart |
 
-Projects, source snapshots, profiles, approvals, suites, runs, reports and evidence form the shared vocabulary. The core coordinates lifecycle, persistence, reconciliation and comparison without embedding a specific test framework into those concepts.
+Details and acceptance rules: [docs/roadmap.md](docs/roadmap.md).
 
-### Specialized providers
+## Quick start
 
-Providers translate a project's language, build system and target requirements into discovery, preparation, collection and execution. They preserve native test identities and artifacts while returning results through common contracts. A new language is a validated execution profile, not a renamed file picker.
+Requirements: **Windows**, **Python 3.11+**, **Node.js 22**, and network access to the company Ollama server.
 
-### Company-controlled AI
+```powershell
+git clone https://github.com/ziademad02153/tracefold.git
+cd tracefold
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+npm ci
+npm start
+```
 
-The model service supplies test drafts and advisory analysis. Expected behavior and human approval remain explicit. Existing-test execution is independent of generation. Local model hosting describes the AI boundary; repository and package acquisition have their own network requirements.
+The workspace opens in your browser. On first launch, click **Try a demo project**. It tests a small oven controller with one hidden bug, so you see the whole journey in about two minutes. To test your own code, click **Add project** and choose a GitHub repository or a folder on your computer.
 
-### Traceable execution
+| Setting | Default |
+|---|---|
+| `OLLAMA_BASE_URL` | `http://10.11.3.181:11434` |
+| Test-writing model | `qwen3-coder:30b` |
+| Failure judge model | `qwen3.5:35b-a3b` |
 
-An execution connects an immutable source snapshot, an approved suite, an environment and native results. Independent identities allow the platform to answer whether the code, tests or environment changed between two outcomes.
+Models can be changed in the app under **Advanced → AI models**. All settings and commands are in the [developer guide](docs/development.md).
 
-<sub>Engineering references: <a href="docs/README.md">documentation</a> · <a href="CONTRIBUTING.md">contribution guide</a> · <a href="docs/assets/README.md">asset credits</a>.</sub>
+## Architecture
 
-### Author
-Tracefold is designed and implemented by Ziad Emad Allam.
+<p align="center">
+  <img src="docs/images/architecture.svg" width="100%" alt="Web workspace on top of a shared execution core, with Python, hardware simulation, C/C++ and simulator/lab providers" />
+</p>
+
+| Part | Where |
+|---|---|
+| Web workspace (React, TypeScript, Vite) | [`src/`](src) |
+| API and composition (FastAPI) | [`app.py`](app.py), [`execution_api.py`](execution_api.py) |
+| Shared lifecycle: approval, runs, background jobs | [`execution_core/`](execution_core) |
+| Python provider: environments, generation, quality checks, mutation | [`providers/`](providers) |
+| Demo project | [`examples/demo-oven/`](examples/demo-oven) |
+
+Each test run uses an isolated virtual environment with no credentials passed in. Approved suites are locked by SHA-256 hash, so nothing runs unless a person approved it. More detail: [architecture](docs/architecture/overview.md).
+
+## Documentation
+
+| | |
+|---|---|
+| [Developer guide](docs/development.md) | Setup, configuration, verification commands |
+| [Architecture](docs/architecture/overview.md) | How the code is organised |
+| [Roadmap](docs/roadmap.md) | Embedded phases and acceptance rules |
+| [Validation](docs/validation/README.md) | Measured results on real projects |
+| [Contributing](CONTRIBUTING.md) | How to propose changes |
+
+---
+
+<p align="center"><sub>Tracefold · internal testing platform · Python today, embedded next</sub></p>

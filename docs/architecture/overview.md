@@ -1,6 +1,6 @@
 # As-built architecture
 
-This is the authoritative architecture reference. [Historical reviews](../archive/README.md) retain the original findings; they are not independent audits or competing current designs.
+This is the authoritative architecture reference for the code as it is today.
 
 ## Dependency direction
 
@@ -42,7 +42,7 @@ SQLite is the local default through SQLAlchemy. PostgreSQL configuration exists 
 
 Application data now resolves through [runtime_paths.py](../../runtime_paths.py). New checkouts default to a sibling data directory; this local E:\Tracefold installation uses E:\Tracefold-data for its database and snapshots. TRACEFOLD_DATA_DIR overrides the location and DATABASE_URL independently selects a database. Legacy locations remain compatible until explicitly migrated. Moving local data outside source is housekeeping, not distributed storage, a backup system or multi-user deployment acceptance.
 
-There is currently no authenticated user/project membership boundary. The connected-repository check verifies that a repository exists in the local workspace, not that a particular user is authorized. Consequently, binding the existing API to a shared address or adding DNS/login UI is insufficient. The [ordered delivery gates](../roadmap.md#local-mvp-to-company-service-ordered-delivery-plan) own the required authorization, migration, worker and operational work.
+There is currently no authenticated user/project membership boundary. The connected-repository check verifies that a repository exists in the local workspace, not that a particular user is authorized. Consequently, binding the existing API to a shared address or adding DNS/login UI is insufficient. [Phase 3: Team service](../roadmap.md#phase-3-team-service) owns the required authorization, migration, worker and operational work.
 
 ## Preparation and execution
 
