@@ -18,11 +18,11 @@ export function ProjectNavigation({repo,active}:{repo:string;active:'overview'|'
   return <div className="project-header">
     <p className="eyebrow breadcrumb"><a href="#projects">Projects</a> / {name}</p>
     <div className="project-title-row">
-      <div><h1 className="project-title">{name}</h1>
+      <div><h2 className="project-title">{name}</h2>
         <p className="project-meta">{local?'Folder on this computer':<>GitHub · {repo.split('/')[0]}</>} · Python</p></div>
       <ProjectActions repo={repo}/>
     </div>
-    <nav className="project-tabs" aria-label="Project navigation">{[['overview','Overview','project'],['runs','Run history','runs'],['ai-review','Pull request review','ai-review']].map(([key,label,route])=><a key={key} href={'#'+route+'/'+encoded} aria-current={active===key?'page':undefined}>{label}</a>)}</nav>
+    <nav className="project-tabs" aria-label="Project navigation">{([['overview','Overview','project'],['runs','Run history','runs'],['ai-review','Pull request review','ai-review']] as const).filter(([key])=>!(local&&key==='ai-review')).map(([key,label,route])=><a key={key} href={'#'+route+'/'+encoded} aria-current={active===key?'page':undefined}>{label}</a>)}</nav>
   </div>
 }
 
@@ -227,9 +227,9 @@ export function ProjectHome({repo}:{repo:string}){
         <button className={'button '+(drafts.length?'secondary':'primary-cta')} disabled={!!actionBusy||!!job} onClick={handleAutoPipeline}>
           {job?'Working…':profile?.environment?'Generate new tests':'Start: generate tests'}
         </button>
-        {estimate&&!job&&<span className="field-help">{targets.length} file{targets.length>1?'s':''} · {estimate} the first time; unchanged files are reused next time.</span>}
         {latestRun?.suite_id&&<button className="button secondary" disabled={!!actionBusy} onClick={handleExportLocal}>Save tests into my project</button>}
         {latestRun?.suite_id&&!repo.startsWith('local/')&&<button className="button secondary" disabled={!!actionBusy} onClick={handlePushGitHub}>Open a GitHub pull request</button>}
+        {estimate&&!job&&<p className="field-help estimate-note">{targets.length} file{targets.length>1?'s':''} · {estimate} the first time; unchanged files are reused next time.</p>}
       </div>
       <details className="advanced-settings" style={{marginTop:'16px'}}>
         <summary>Advanced: AI models, environment and choosing files</summary>
@@ -298,7 +298,7 @@ export function ProjectHome({repo}:{repo:string}){
       </section>
     })()}
 
-    {profile&&profile.runs.length>0&&<section className="surface" style={{padding:'18px',border:'1px solid var(--border)'}}>
+    {profile&&profile.runs.length>0&&<section className="surface">
       <div className="section-heading">
         <div>
           <p className="eyebrow">History</p>
@@ -307,34 +307,14 @@ export function ProjectHome({repo}:{repo:string}){
         <span>{profile.runs.length} run{profile.runs.length===1?'':'s'}</span>
       </div>
 
-      <div style={{overflowX:'auto',marginTop:'12px'}}>
-        <table style={{width:'100%',borderCollapse:'collapse',textAlign:'left',fontSize:'14px'}}>
-          <thead>
-            <tr style={{borderBottom:'1px solid var(--border)',color:'var(--muted)'}}>
-              <th style={{padding:'10px 8px'}}>Run</th>
-              <th style={{padding:'10px 8px'}}>When</th>
-              <th style={{padding:'10px 8px'}}>Result</th>
-              <th style={{padding:'10px 8px'}}>Tests</th>
-              <th style={{padding:'10px 8px',textAlign:'right'}}></th>
-            </tr>
-          </thead>
-          <tbody>
-            {[...profile.runs].reverse().slice(0,5).map((r,idx)=><tr key={r.id} style={{borderBottom:'1px solid var(--border)'}}>
-              <td style={{padding:'12px 8px',fontWeight:650}}>Run {profile.runs.length-idx}</td>
-              <td style={{padding:'12px 8px',color:'var(--muted)'}}>{timeLabel(r.completed_at)}</td>
-              <td style={{padding:'12px 8px'}}><StatusBadge status={r.status}/></td>
-              <td style={{padding:'12px 8px'}}>
-                {r.summary?`${r.summary.passed} working · ${r.summary.failed} not working`:r.suite_id?'Your approved tests':'Project’s own tests'}
-              </td>
-              <td style={{padding:'12px 8px',textAlign:'right'}}>
-                <a className="button secondary" style={{padding:'4px 10px',fontSize:'12px'}} href={'#execution/'+profile.id+'/'+r.id}>
-                  Open →
-                </a>
-              </td>
-            </tr>)}
-          </tbody>
-        </table>
-      </div>
+      <ul className="run-list">{[...profile.runs].reverse().slice(0,5).map((r,idx)=><li key={r.id}>
+        <a href={'#execution/'+profile.id+'/'+r.id}>
+          <strong>Run {profile.runs.length-idx}</strong>
+          <span className="run-when">{timeLabel(r.completed_at)}</span>
+          <StatusBadge status={r.status}/>
+          <span className="run-tests">{r.summary?`${r.summary.passed} working · ${r.summary.failed} not working`:r.suite_id?'Your approved tests':'Project’s own tests'}</span>
+          <span className="run-open" aria-hidden="true">→</span>
+        </a></li>)}</ul>
     </section>}
   </div>
 }

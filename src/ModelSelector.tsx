@@ -18,7 +18,7 @@ export function ModelSelector(){
   useEffect(()=>{api<ModelSettings>('settings/models').then(setSettings).catch(e=>setError(e instanceof Error?e.message:String(e)))},[])
   if(error&&!settings)return <span className="muted" style={{fontSize:'12px'}}>Model settings unavailable</span>
   if(!settings)return null
-  const chat=settings.available.filter(m=>!/embed|bge|ocr|translate/i.test(m.name))
+  const chat=(settings.available||[]).filter(m=>!/embed|bge|ocr|translate/i.test(m.name))
   async function choose(role:keyof Roles,name:string){
     setSaving(true);setError('')
     const body=role==='test_model'?{test_model:name,review_model:name}:{[role]:name}

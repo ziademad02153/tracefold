@@ -41,6 +41,8 @@ export async function fixture(page,override){
     else if(path.endsWith('/runs')){state.profile.runs.push({...run2,id:'run-three',status:'passed',summary:{...run2.summary,passed:2,failed:0},tests:run2.tests.map(t=>({...t,status:'passed'}))});data=state.profile}
     else if(path==='reports'||path==='pulls'||path==='testing/sessions'||path==='testing/branches')data=[]
     else if(path==='testing/runner')data={ready:true,message:'Ready'}
+    else if(path==='settings/models')data={reachable:true,server:'http://model.test',error:null,available:[{name:'coder:30b',parameters:'30B'},{name:'judge:35b',parameters:'35B'}],selected:{test_model:'coder:30b',review_model:'coder:30b',triage_model:'judge:35b'},defaults:{test_model:'coder:30b',review_model:'coder:30b',triage_model:'judge:35b'}}
+    else if(path==='executions/jobs')data=[]
     else if(path==='reports/review-one')data=report
     else{await route.fulfill({status:404,json:{detail:'Controlled fixture: route not found'}});return}
     await route.fulfill({json:data})

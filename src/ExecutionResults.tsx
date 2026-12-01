@@ -163,16 +163,15 @@ ${failing.length?`<h2>Problems to fix (${failing.length})</h2><ul>${rows}</ul>`:
   if(!run)return <section className="surface empty-state">
     <div className="section-heading">
       <div>
-        <p className="eyebrow">Execution inventory</p>
-        <h2>{runId ? 'Execution not found' : 'No execution evidence recorded'}</h2>
+        <p className="eyebrow">Results</p>
+        <h2>{runId ? 'This result was not found' : 'No results yet'}</h2>
       </div>
     </div>
     <p>
-      {runId ? 'This execution does not belong to this environment snapshot.' : 'Run the automated project pipeline or execute baseline tests to record verified evidence.'}
+      {runId ? 'It belongs to a different test setup. Open the project to see its latest results.' : 'Generate tests or run the project’s own tests above. Results appear here when they finish.'}
     </p>
     <div className="action-group" style={{marginTop:'16px'}}>
-      <a className="button" href={'#execution/'+profile.id}>Go to pipeline</a>
-      <a className="button secondary" href={'#execution/'+profile.id+'/generate'}>Custom test designer</a>
+      {runId&&<a className="button secondary" href={'#project/'+encodeURIComponent(profile.repo)}>Back to the project</a>}
       {profile.runs.length>0&&<a className="button secondary" href={'#execution/'+profile.id+'/'+profile.runs.at(-1)!.id}>Open latest saved result →</a>}
     </div>
   </section>

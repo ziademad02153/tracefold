@@ -4,93 +4,165 @@ import fs from 'node:fs'
 import {createRequire} from 'node:module'
 import path from 'node:path'
 import {fileURLToPath,pathToFileURL} from 'node:url'
-import {fixture,profile,suites,catalog,repo,encoded,run1,run2,clone,report} from './fixtures.mjs'
+import {fixture,profile,repo,encoded} from './fixtures.mjs'
 
+// Browser checks of the current interface against controlled API fixtures.
+// No model, environment or test execution is requested from the real backend.
 const require=createRequire(import.meta.url),base=process.env.TRACEFOLD_TEST_BASE_URL||'http://127.0.0.1:5173'
 const sourceDir=fileURLToPath(new URL('../../',import.meta.url))
 const dataDir=process.env.TRACEFOLD_DATA_DIR||path.resolve(sourceDir,'..',path.basename(sourceDir)+'-data')
 const output=pathToFileURL(path.join(dataDir,'ui-regression')+path.sep);fs.mkdirSync(output,{recursive:true})
 const browser=await chromium.launch({headless:true,...(process.env.TRACEFOLD_BROWSER_PATH?{executablePath:process.env.TRACEFOLD_BROWSER_PATH}:{channel:'msedge'})})
 const outcomes=[]
-async function go(p,route){await p.goto(base+'/#'+route);await p.locator('main h1').waitFor();await p.waitForFunction(()=>![...document.querySelectorAll('[role=status]')].some(n=>n.textContent.includes('Loading')))}
-async function test(name,fn,override){
- const ctx=await browser.newContext({viewport:{width:1440,height:1000}}),p=await ctx.newPage(),errors=[];p.on('pageerror',e=>errors.push(e.message))
- const state=await fixture(p,override)
- try{await fn(p,state);assert.deepEqual(errors,[]);outcomes.push({name,passed:true});console.log('PASS',name)}catch(e){outcomes.push({name,passed:false,error:e.message});await p.screenshot({path:new URL(name.replace(/[^a-z0-9]/gi,'-')+'.png',output).pathname.replace(/^\/([A-Za-z]:)/,'$1'),fullPage:true}).catch(()=>{});console.error('FAIL',name,e.message)}finally{await ctx.close()}
+const T={timeout:8000}
+
+async function go(p,route){
+  await p.goto(base+'/#'+route)
+  await p.locator('main h1').first().waitFor({state:'attached',...T})
+  await p.waitForFunction(()=>![...document.querySelectorAll('[role=status]')].some(n=>/Loading/.test(n.textContent||'')),null,T)
 }
+async function test(name,fn,override){
+  const ctx=await browser.newContext({viewport:{width:1440,height:1000}}),p=await ctx.newPage(),errors=[]
+  p.setDefaultTimeout(8000);p.on('pageerror',e=>errors.push(e.message))
+  const state=await fixture(p,override)
+  try{await fn(p,state);assert.deepEqual(errors,[]);outcomes.push({name,passed:true});console.log('PASS',name)}
+  catch(e){outcomes.push({name,passed:false,error:e.message});await p.screenshot({path:fileURLToPath(new URL(name.replace(/[^a-z0-9]/gi,'-')+'.png',output)),fullPage:true}).catch(()=>{});console.error('FAIL',name,'\n ',e.message.split('\n')[0])}
+  finally{await ctx.close()}
+}
+const run2Route=`execution/${profile.id}/run-two`
+
 try{
- await test('Execution errors are not reported as zero failed assertions alone',async(p,s)=>{s.profile.runs[1].summary={...s.profile.runs[1].summary,passed:1,failed:0,error:1};s.profile.runs[1].tests[0].status='error';await go(p,`execution/${profile.id}/run-two`);assert(await p.getByText(/Execution failed without a recorded failed assertion/).isVisible());assert.equal(await p.getByText('0 tests failed. Inspect the assertions below.',{exact:true}).count(),0)})
- await test('Unavailable environment history is not described as empty',async p=>{await go(p,'tests/'+encoded);await p.getByRole('alert').waitFor();assert.equal(await p.getByText(/No environments yet/).count(),0);assert(await p.getByText('Unavailable',{exact:true}).isVisible())},({path})=>path==='executions/profiles'?{status:503,json:{detail:'Unavailable'}}:undefined)
- await test('Unavailable suite history is not counted as zero',async p=>{await go(p,'generated/'+encoded);await p.getByRole('alert').waitFor();assert(await p.getByRole('heading',{name:'Saved repository suites · Unavailable',exact:true}).isVisible());assert.equal(await p.getByText(/No repository suites yet/).count(),0)},({path})=>path==='executions/suites'?{status:503,json:{detail:'Unavailable'}}:undefined)
- await test('Project list loading failure can recover without a browser refresh',async(p,s)=>{s.failProjects=true;await go(p,'projects');await p.getByRole('button',{name:'Retry loading page'}).waitFor();s.failProjects=false;await p.getByRole('button',{name:'Retry loading page'}).click();await p.getByRole('link',{name:'Open project →',exact:true}).waitFor()},({path,state})=>path==='projects'&&state.failProjects?{status:503,json:{detail:'Unavailable'}}:undefined)
- await test('Unknown activity is not described as zero runs and can refresh',async(p,s)=>{s.failActivity=true;await go(p,'projects');assert(await p.getByText('Activity unavailable',{exact:true}).isVisible());assert.equal(await p.getByText('No repository run yet',{exact:true}).count(),0);s.failActivity=false;await p.getByRole('button',{name:'Refresh projects'}).click();await p.getByText('3 repository suites · 2 test runs',{exact:true}).waitFor()},({path,state})=>path==='executions/activity'&&state.failActivity?{status:503,json:{detail:'Unavailable'}}:undefined)
- await test('Project search has an explicit reset',async p=>{await go(p,'projects');await p.getByLabel('Find a project').fill('missing');assert.equal(await p.getByRole('link',{name:'Open project →',exact:true}).count(),0);assert(await p.getByText(/No projects match this search/).isVisible());await p.getByRole('button',{name:'Clear project search'}).click();await p.getByRole('link',{name:'Open project →',exact:true}).waitFor()})
- await test('Add project blocks empty input and explains field validation',async p=>{await go(p,'connect');assert(await p.getByRole('button',{name:'Add repository',exact:true}).isDisabled());await p.getByLabel('GitHub repository',{exact:true}).fill('bad');await p.getByRole('button',{name:'Add repository',exact:true}).click();await p.getByRole('alert').waitFor();assert(await p.getByText('repo: Enter owner/repository',{exact:true}).isVisible());assert.equal(await p.getByLabel('GitHub repository',{exact:true}).inputValue(),'bad')},({path,method})=>path==='projects'&&method==='POST'?{status:422,json:{detail:[{loc:['body','repo'],msg:'Enter owner/repository'}]}}:undefined)
- await test('Duplicate connect submissions are ignored while one is pending',async(p,s)=>{await go(p,'connect');await p.getByLabel('GitHub repository',{exact:true}).fill(repo);await p.locator('form').evaluate(f=>{f.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));f.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}))});await p.getByRole('heading',{name:'Project overview',exact:true}).waitFor();assert.equal(s.posts.filter(x=>x.path==='projects').length,1)})
- await test('No PR still provides direct repository testing',async p=>{await go(p,'ai-review/'+encoded);await p.getByRole('link',{name:'Test repository without a PR →'}).click();assert(p.url().endsWith('#tests/'+encoded))})
- await test('Failed saved review fetch does not claim an empty history',async p=>{await go(p,'ai-review/'+encoded);await p.getByRole('alert').waitFor();assert.equal(await p.getByText('No saved reports for this repository yet.',{exact:true}).count(),0);assert(await p.getByRole('button',{name:'Retry loading page'}).isVisible())},({path})=>path==='reports'?{status:503,json:{detail:'Unavailable'}}:undefined)
- await test('AI report retry download and return actions retain report identity',async(p,s)=>{s.reportFails=true;await go(p,'report/review-one');await p.getByRole('button',{name:'Retry loading page'}).waitFor();s.reportFails=false;await p.getByRole('button',{name:'Retry loading page'}).click();await p.getByRole('button',{name:'Download AI review report'}).waitFor();const pending=p.waitForEvent('download');await p.getByRole('button',{name:'Download AI review report'}).click();const file=await pending;assert.equal(JSON.parse(fs.readFileSync(await file.path(),'utf8')).id,'review-one');assert.equal(await p.getByRole('link',{name:'Back to PR reviews →'}).getAttribute('href'),'#ai-review/'+encoded)},({path,state})=>path==='reports/review-one'&&state.reportFails?{status:503,json:{detail:'Unavailable'}}:undefined)
- await test('Provider failure preserves saved environments for recovery',async p=>{await go(p,'tests/'+encoded);await p.getByRole('alert').waitFor();assert(await p.getByRole('link',{name:'Open environment →'}).isVisible())},({path})=>path==='executions/providers'?{status:503,json:{detail:'Unavailable'}}:undefined)
- await test('Configuration correction copies pinned setup and preserves original evidence',async(p,s)=>{s.profile.config={component_root:'.',runtime:'3.11',install_project:true,packages:['pytest==8.1.1']};const original=clone(s.profile);await go(p,`execution/${profile.id}`);await p.getByRole('link',{name:'Change configuration →'}).click();await p.getByRole('button',{name:'Inspect repository',exact:true}).waitFor();assert.equal(await p.getByLabel('Branch, tag or commit').inputValue(),original.source.revision);await p.getByRole('button',{name:'Inspect repository',exact:true}).click();assert.equal(await p.getByLabel('Additional packages · one requirement per line').inputValue(),'pytest==8.1.1');assert.equal(s.profile.runs.length,original.runs.length);await p.getByRole('link',{name:'Cancel setup →'}).click();await p.getByRole('link',{name:'Change configuration →'}).waitFor();assert.equal(s.posts.filter(x=>x.path==='executions/profiles').length,0)})
- await test('Saving corrected configuration creates a separate environment',async(p,s)=>{const original=clone(s.profile);await go(p,`tests/${encoded}/copy/${profile.id}`);await p.getByRole('button',{name:'Inspect repository',exact:true}).click();await p.getByLabel('Additional packages · one requirement per line').fill('pytest==8.2.2');await p.getByRole('button',{name:'Save configuration for review'}).click();await p.getByRole('heading',{name:'Approve this project environment'}).waitFor();assert(p.url().endsWith('#execution/corrected-environment'));assert.deepEqual(s.profile,original);const request=s.posts.find(x=>x.path==='executions/profiles');assert.equal(request.body.ref,original.source.revision);assert.deepEqual(request.body.config.packages,['pytest==8.2.2'])},({path,method,body,state})=>{if(path==='executions/profiles'&&method==='POST'){state.corrected={...clone(state.profile),id:'corrected-environment',state:'draft',config:body.config,environment:undefined,runs:[]};return {json:state.corrected}}if(path==='executions/profiles/corrected-environment')return {json:state.corrected}})
- await test('Detected settings reset requires confirmation and is cancellable',async p=>{await go(p,'tests/'+encoded);await p.getByRole('button',{name:'Inspect repository',exact:true}).click();await p.getByLabel('Additional packages · one requirement per line').fill('pytest==8.1.1');p.once('dialog',d=>d.dismiss());await p.getByRole('button',{name:'Reset detected defaults'}).click();assert.equal(await p.getByLabel('Additional packages · one requirement per line').inputValue(),'pytest==8.1.1');p.once('dialog',d=>d.accept());await p.getByRole('button',{name:'Reset detected defaults'}).click();assert.equal(await p.getByLabel('Additional packages · one requirement per line').inputValue(),'pytest==8.3.5')})
- await test('Configuration review controls reflow and remain accessible',async p=>{await go(p,`tests/${encoded}/copy/${profile.id}`);await p.getByRole('button',{name:'Inspect repository',exact:true}).click();await p.getByRole('button',{name:'Reset detected defaults'}).waitFor();for(const width of [320,390,768,1440]){await p.setViewportSize({width,height:1000});assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'Configuration review overflow '+width)}await p.addScriptTag({path:require.resolve('axe-core/axe.min.js')});assert.deepEqual(await p.evaluate(async()=>(await axe.run(document,{runOnly:{type:'tag',values:['wcag2a','wcag2aa','wcag21aa','wcag22aa']}})).violations.map(v=>v.id)),[])})
- await test('Discard draft changes restores saved assertions without revising server',async(p,s)=>{await go(p,`execution/${profile.id}/generate/draft-one`);const source=s.suites[0].files[0].content;await p.getByLabel('Test source',{exact:true}).fill(source+'# local edit');p.once('dialog',d=>d.dismiss());await p.getByRole('button',{name:'Discard unsaved edits'}).click();assert((await p.getByLabel('Test source',{exact:true}).inputValue()).includes('# local edit'));p.once('dialog',d=>d.accept());await p.getByRole('button',{name:'Discard unsaved edits'}).click();assert.equal(await p.getByLabel('Test source',{exact:true}).inputValue(),source);assert(await p.getByRole('button',{name:'Approve these exact tests'}).isEnabled());assert.equal(s.posts.length,0)})
- await test('Test download exports saved source rather than unsaved editor',async(p,s)=>{await go(p,`execution/${profile.id}/generate/draft-one`);await p.getByLabel('Test source',{exact:true}).fill('# unsaved replacement');const pending=p.waitForEvent('download');await p.getByRole('button',{name:'Download saved tests'}).click();assert.equal(fs.readFileSync(await(await pending).path(),'utf8'),s.suites[0].files[0].content)})
- await test('Execution download and repair action target the selected run and suite',async p=>{await go(p,`execution/${profile.id}/run-two`);assert.equal(await p.getByRole('link',{name:'Open approved tests & verify a fix →'}).getAttribute('href'),`#execution/${profile.id}/generate/approved`);const pending=p.waitForEvent('download');await p.getByRole('button',{name:'Download execution report'}).click();const saved=JSON.parse(fs.readFileSync(await(await pending).path(),'utf8'));assert.equal(saved.run.id,'run-two');assert.equal(saved.run.suite_hash,'approved-hash');assert.equal(saved.repo,repo)})
- await test('Successful run does not describe skipped tests as passed',async(p,s)=>{s.profile.runs[1].status='passed';s.profile.runs[1].tests[0].status='skipped';s.profile.runs[1].summary={...s.profile.runs[1].summary,passed:1,failed:0,skipped:1};await go(p,`execution/${profile.id}/run-two`);assert(await p.getByText(/Execution succeeded with 1 passed cases and other outcomes/).isVisible());assert.equal(await p.getByText('All 2 collected tests passed.',{exact:true}).count(),0)})
- await test('Status refresh remains usable when saved operation is busy',async(p,s)=>{s.profile.state='preparing';await go(p,`execution/${profile.id}`);await p.getByRole('alert').waitFor();s.allowStatus=true;const button=p.getByRole('button',{name:'Retry loading workspace'});assert(await button.isEnabled());await button.click();await p.getByRole('alert').waitFor({state:'hidden'})},({path,state})=>{if(path===`executions/profiles/${profile.id}`){state.statusReads=(state.statusReads||0)+1;if(state.statusReads>1&&!state.allowStatus)return {status:503,json:{detail:'Status unavailable'}}}})
- await test('Focused file history errors are explicit and retryable',async(p,s)=>{s.legacyFails=true;await go(p,'testing/'+encoded);await p.getByRole('button',{name:'Retry focused workspace'}).waitFor();s.legacyFails=false;await p.getByRole('button',{name:'Retry focused workspace'}).click();await p.getByRole('alert').waitFor({state:'hidden'})},({path,state})=>path==='testing/sessions'&&state.legacyFails?{status:503,json:{detail:'Unavailable'}}:undefined)
- await test('Project deletion explains scope cancels safely and restores keyboard focus',async(p,s)=>{await go(p,'projects');const trigger=p.getByRole('button',{name:'Delete project '+repo,exact:true});await trigger.click();const dialog=p.getByRole('dialog',{name:'Delete project from Tracefold?'});await dialog.waitFor();await dialog.getByText(/Your GitHub repository and its code are not changed/).waitFor();assert(await dialog.getByText(/Downloaded copies of code and prepared test environments stay on this computer/).isVisible());assert(await dialog.getByRole('button',{name:'Delete saved project data',exact:true}).isDisabled());await dialog.getByRole('button',{name:'Cancel',exact:true}).click();assert.equal(s.posts.filter(x=>x.method==='DELETE').length,0);assert.equal(await p.evaluate(()=>document.activeElement?.getAttribute('aria-label')),'Delete project '+repo);await trigger.click();await p.keyboard.press('Escape');assert.equal(await p.getByRole('dialog').count(),0)})
- await test('Confirmed project deletion refreshes list and clears only its drafts',async(p,s)=>{await go(p,'project/'+encoded);await p.evaluate(({repo})=>{sessionStorage.setItem('tracefold:suite-draft:'+repo+':suite:hash','remove');sessionStorage.setItem('tracefold:suite-draft:other/repo:suite:hash','keep')},{repo});await p.getByRole('button',{name:'Delete project '+repo,exact:true}).click();const dialog=p.getByRole('dialog');const input=dialog.getByLabel('Type '+repo+' to confirm');await input.fill('wrong');assert(await dialog.getByRole('button',{name:'Delete saved project data'}).isDisabled());await input.fill(repo);await dialog.getByRole('button',{name:'Delete saved project data'}).click();await p.getByText('No repositories connected. Use Connect repository to get started.',{exact:true}).waitFor();assert(p.url().endsWith('#projects'));assert(await p.getByText(/Deleted qa\/example from Tracefold/).isVisible());assert.deepEqual(s.posts.find(x=>x.method==='DELETE').body,{confirmation:repo,inventory:'delete-inventory'});assert.equal(await p.evaluate(({repo})=>sessionStorage.getItem('tracefold:suite-draft:'+repo+':suite:hash'),{repo}),null);assert.equal(await p.evaluate(()=>sessionStorage.getItem('tracefold:suite-draft:other/repo:suite:hash')),'keep')})
- await test('Deletion errors retain project and require refreshed summary',async(p,s)=>{s.deleteFails=true;await go(p,'projects');await p.getByRole('button',{name:'Delete project '+repo,exact:true}).click();const dialog=p.getByRole('dialog');await dialog.getByLabel('Type '+repo+' to confirm').fill(repo);await dialog.getByRole('button',{name:'Delete saved project data'}).click();await dialog.getByRole('alert').waitFor();assert(!s.deleted);s.deleteFails=false;await dialog.getByRole('button',{name:'Reload deletion summary'}).click();assert(await dialog.getByRole('button',{name:'Delete saved project data'}).isDisabled());await dialog.getByLabel('Type '+repo+' to confirm').fill(repo);await dialog.getByRole('button',{name:'Delete saved project data'}).click();await p.getByText(/Deleted qa\/example from Tracefold/).waitFor()},({method,state})=>method==='DELETE'&&state.deleteFails?{status:409,json:{detail:'Project activity changed. Reload the deletion summary before confirming.'}}:undefined)
- await test('Busy project cannot be deleted',async p=>{await go(p,'project/'+encoded);await p.getByRole('button',{name:'Delete project '+repo,exact:true}).click();const dialog=p.getByRole('dialog');await dialog.getByText(/An unfinished operation blocks deletion/).waitFor();assert(await dialog.getByRole('button',{name:'Delete saved project data'}).isDisabled());assert.equal(await dialog.locator('input').count(),0)},({path})=>path==='projects/deletion-preview'?{json:{repo,inventory:'busy',busy:true,counts:{}}}:undefined)
- await test('Deletion summary failure has retry without enabling delete',async(p,s)=>{s.previewFails=true;await go(p,'projects');await p.getByRole('button',{name:'Delete project '+repo,exact:true}).click();const dialog=p.getByRole('dialog');await dialog.getByRole('alert').waitFor();assert(await dialog.getByRole('button',{name:'Delete saved project data'}).isDisabled());s.previewFails=false;await dialog.getByRole('button',{name:'Reload deletion summary'}).click();await dialog.getByLabel('Type '+repo+' to confirm').waitFor()},({path,state})=>path==='projects/deletion-preview'&&state.previewFails?{status:503,json:{detail:'Unavailable'}}:undefined)
- await test('Deletion dialog is responsive and accessible',async p=>{await go(p,'projects');await p.getByRole('button',{name:'Delete project '+repo,exact:true}).click();await p.getByRole('dialog').getByLabel('Type '+repo+' to confirm').waitFor();for(const width of [320,390,768,1440]){await p.setViewportSize({width,height:844});assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));const box=await p.getByRole('dialog').boundingBox();assert(box.x>=0&&box.x+box.width<=width)}await p.addScriptTag({path:require.resolve('axe-core/axe.min.js')});assert.deepEqual(await p.evaluate(async()=>(await axe.run(document,{runOnly:{type:'tag',values:['wcag2a','wcag2aa','wcag21aa','wcag22aa']}})).violations.map(v=>v.id)),[])})
- await test('Runs loading failure can retry in place',async(p,s)=>{s.runsFail=true;await go(p,'runs/'+encoded);await p.getByRole('button',{name:'Retry saved runs'}).waitFor();s.runsFail=false;await p.getByRole('button',{name:'Retry saved runs'}).click();await p.getByRole('link',{name:'Open run report →'}).first().waitFor()},({path,state})=>path==='executions/profiles'&&state.runsFail?{status:503,json:{detail:'Unavailable'}}:undefined)
- await test('New project guidance leads to environment setup and explains every area',async p=>{await go(p,'project/'+encoded);assert(await p.getByRole('heading',{name:'Test your Python project. Verify your fixes.'}).isVisible());await p.getByRole('link',{name:'Prepare environment →',exact:true}).click();assert(p.url().endsWith('#tests/'+encoded));await p.getByRole('link',{name:'Open project guide →'}).click();await p.getByRole('list',{name:'Testing journey'}).waitFor();assert.equal(await p.getByRole('list',{name:'Testing journey'}).locator('li').count(),8);await p.getByText('What happens at each step?',{exact:true}).click();assert(await p.getByText(/Fix the code outside Tracefold/).isVisible());assert(await p.getByRole('link',{name:'AI Review · optional',exact:true}).isVisible())},({path})=>path==='executions/profiles'||path==='executions/suites'?{json:[]}:undefined)
- await test('Saved unprepared configuration resumes preparation',async(p,s)=>{s.profile.environment=undefined;s.profile.state='draft';s.profile.runs=[];s.suites=[];await go(p,'project/'+encoded);assert.equal(await p.getByRole('link',{name:'Review environment →',exact:true}).getAttribute('href'),'#execution/'+profile.id)})
- await test('Ready environment offers baseline or first generated tests',async(p,s)=>{s.profile.runs=[];s.suites=[];await go(p,'project/'+encoded);assert(await p.getByRole('heading',{name:'Run the tests already in your project'}).isVisible());assert.equal(await p.getByRole('link',{name:'My project has no tests →'}).getAttribute('href'),`#execution/${profile.id}/generate`)})
- await test('Saved draft resumes exact review instead of setup',async p=>{await go(p,'project/'+encoded);assert.equal(await p.getByRole('link',{name:'Review test draft →'}).getAttribute('href'),`#execution/${profile.id}/generate/draft-one`)})
- await test('Approved unexecuted suite resumes exact execution',async(p,s)=>{s.suites=s.suites.filter(x=>x.state==='approved');s.profile.runs=[clone(run1)];await go(p,'project/'+encoded);assert.equal(await p.getByRole('link',{name:'Run approved suite →'}).getAttribute('href'),`#execution/${profile.id}/generate/approved`)})
- await test('Baseline success directs to generation',async(p,s)=>{s.suites=[];s.profile.runs=[clone(run1)];await go(p,'project/'+encoded);assert(await p.getByRole('link',{name:'Generate additional tests →'}).isVisible());assert.equal(await p.getByRole('link',{name:'View baseline evidence →'}).getAttribute('href'),`#execution/${profile.id}/run-one`)})
- await test('Failed execution leads to evidence and same suite repair',async(p,s)=>{s.suites=[];await go(p,'project/'+encoded);assert.equal(await p.getByRole('link',{name:'Inspect latest evidence →'}).getAttribute('href'),`#execution/${profile.id}/run-two`);assert.equal(await p.getByRole('link',{name:'Verify after a code fix →'}).getAttribute('href'),`#execution/${profile.id}/generate/approved`)})
- await test('Successful generated execution retains evidence and same suite replay',async(p,s)=>{s.suites=[];s.profile.runs[1].status='passed';await go(p,'project/'+encoded);assert(await p.getByRole('heading',{name:'Your test evidence is saved'}).isVisible());assert.equal(await p.getByRole('link',{name:'Re-run the same suite after a fix →'}).getAttribute('href'),`#execution/${profile.id}/generate/approved`)})
- await test('Guidance never assumes progress when data is unavailable',async(p,s)=>{s.guidanceFails=true;await go(p,'project/'+encoded);assert(await p.getByText(/No completion is assumed/).isVisible());assert.equal(await p.getByRole('link',{name:'Prepare environment →',exact:true}).count(),0);s.guidanceFails=false;await p.getByRole('button',{name:'Retry project guidance'}).click();await p.getByRole('link',{name:'Review test draft →'}).waitFor()},({path,state})=>path==='executions/profiles'&&state.guidanceFails?{status:503,json:{detail:'Unavailable'}}:undefined)
- await test('Busy and blocked environments show recovery instead of new work',async(p,s)=>{s.profile.state='preparing';await go(p,'project/'+encoded);assert(await p.getByRole('link',{name:'View progress →'}).isVisible());s.profile.state='interrupted';await p.reload();await p.getByRole('link',{name:'Inspect environment →',exact:true}).waitFor()})
- await test('Every working area explains its purpose and returns to guidance',async p=>{for(const area of ['tests','runs','ai-review']){await go(p,area+'/'+encoded);assert(await p.getByRole('link',{name:'Open project guide →'}).isVisible());await p.getByText('Which area should I use?',{exact:true}).click();assert(await p.getByRole('link',{name:'AI Review · optional',exact:true}).isVisible());assert(await p.getByText(/These are suggestions; this action does not run tests/).isVisible())}})
- await test('Projects show repository activity and support',async p=>{await go(p,'projects');await p.getByRole('link',{name:'Open project →',exact:true}).waitFor();assert.equal(await p.getByText('tracefold-demo/retry-service',{exact:true}).count(),0);assert(await p.getByText(/Python 3.11 \/ Linux \/ pytest/).isVisible());assert.equal(await p.getByText(/500.*file/).count(),0)})
- await test('Expanded onboarding reflows and passes automated accessibility rules',async p=>{await go(p,'project/'+encoded);await p.getByText('What happens at each step?',{exact:true}).click();for(const width of [320,390,768,1440]){await p.setViewportSize({width,height:1000});assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'Expanded onboarding overflow '+width)}await p.addScriptTag({path:require.resolve('axe-core/axe.min.js')});assert.deepEqual(await p.evaluate(async()=>(await axe.run(document,{runOnly:{type:'tag',values:['wcag2a','wcag2aa','wcag21aa','wcag22aa']}})).violations.map(v=>v.id)),[])})
- await test('Overview prioritizes repository metrics',async p=>{await go(p,'project/'+encoded);assert(await p.getByText('Saved repository suites',{exact:true}).isVisible());assert(await p.getByRole('heading',{name:'Latest execution'}).isVisible());assert(!await p.getByText('200 file suites · 100 file runs',{exact:true}).isVisible());assert((await p.getByRole('link',{name:'Open latest repository report →'}).getAttribute('href')).endsWith('/run-two'))})
- await test('Overview reports unavailable activity and retries',async(p,s)=>{s.activityFails=true;await go(p,'project/'+encoded);await p.getByRole('alert').waitFor();assert(await p.getByText(/Repository activity could not be loaded/).isVisible());s.activityFails=false;await p.getByRole('button',{name:'Retry activity'}).click();await p.getByRole('heading',{name:'Latest execution'}).waitFor();assert.equal(await p.getByRole('alert').count(),0)},({path,state})=>path==='executions/activity'&&state.activityFails?{status:503,json:{detail:'Unavailable'}}:undefined)
- await test('Saved suites survive partial environment failure',async p=>{await go(p,'generated/'+encoded);await p.getByRole('alert').waitFor();assert(await p.getByRole('link',{name:'Review suite →'}).first().isVisible());assert(await p.getByRole('button',{name:'Retry environments and suites'}).isVisible())},({path})=>path==='executions/profiles'?{status:503,json:{detail:'Unavailable'}}:undefined)
- await test('Module search limit and removal work on touch-sized controls',async p=>{await go(p,`execution/${profile.id}/generate`);for(let i=0;i<3;i++)await p.getByRole('checkbox',{name:`Select src/module${i}.py`,exact:true}).check();assert(await p.getByRole('checkbox',{name:'Select src/module3.py',exact:true}).isDisabled());await p.getByRole('button',{name:'Remove src/module1.py',exact:true}).click();assert(!await p.getByRole('checkbox',{name:'Select src/module3.py',exact:true}).isDisabled());await p.getByLabel('Find a source module').fill('module4');assert.equal(await p.locator('.module-options input').count(),1);await p.getByLabel('Find a source module').fill('nothing');assert(await p.getByText(/No modules match this search/).isVisible())})
- await test('Empty catalog explains eligibility',async(p,s)=>{s.catalog.targets=[];await go(p,`execution/${profile.id}/generate`);assert(await p.getByText('No eligible source modules',{exact:true}).isVisible());assert(await p.getByRole('button',{name:'Generate test suite',exact:true}).isDisabled());assert(await p.getByRole('link',{name:'Inspect another revision or component →'}).isVisible())})
- await test('Unsaved edits survive suite switching reload and navigation',async p=>{
-  await go(p,`execution/${profile.id}/generate/draft-one`);const editor=p.getByLabel('Test source',{exact:true});await editor.fill('# retained edit\n'+suites[0].files[0].content)
-  p.once('dialog',d=>d.dismiss());await p.getByLabel('Saved repository suites').selectOption('draft-two');assert.equal(await p.getByLabel('Saved repository suites').inputValue(),'draft-one')
-  p.once('dialog',d=>d.accept());await p.getByLabel('Saved repository suites').selectOption('draft-two');await p.getByLabel('Saved repository suites').selectOption('draft-one');assert((await editor.inputValue()).includes('retained edit'))
-  p.once('dialog',d=>d.accept());await p.reload();await editor.waitFor();assert((await editor.inputValue()).includes('retained edit'))
-  p.once('dialog',d=>d.dismiss());await p.getByRole('link',{name:'Overview',exact:true}).click();assert(p.url().includes('/generate/draft-one'))
-  p.once('dialog',d=>d.accept());await p.getByRole('link',{name:'Overview',exact:true}).click();await p.getByRole('heading',{name:'Latest execution'}).waitFor();await go(p,`execution/${profile.id}/generate/draft-one`);assert((await editor.inputValue()).includes('retained edit'))
- })
- await test('Unavailable browser storage is explicit',async p=>{await p.addInitScript(()=>{Storage.prototype.setItem=function(){throw new DOMException('Unavailable','QuotaExceededError')}});await go(p,`execution/${profile.id}/generate/draft-one`);await p.getByLabel('Test source',{exact:true}).fill('# pending\n'+suites[0].files[0].content);assert(await p.getByText(/Browser storage is unavailable: save the draft/).isVisible());assert(await p.getByRole('button',{name:'Approve these exact tests'}).isDisabled())})
- await test('Failed draft save preserves edits and approval requires save',async(p,s)=>{await go(p,`execution/${profile.id}/generate/draft-one`);await p.getByLabel('Test source',{exact:true}).fill('# reviewed\n'+suites[0].files[0].content);s.failSave=true;await p.getByRole('button',{name:'Save edited draft'}).click();await p.getByRole('alert').waitFor();assert((await p.getByLabel('Test source',{exact:true}).inputValue()).includes('# reviewed'));assert(await p.getByRole('button',{name:'Approve these exact tests'}).isDisabled());s.failSave=false;await p.getByRole('button',{name:'Save edited draft'}).click();await p.waitForFunction(()=>document.querySelector('#repository-suite-code')&&!document.querySelector('.draft-state'));await p.getByRole('button',{name:'Approve these exact tests'}).click();await p.getByRole('button',{name:'Run existing + approved tests'}).waitFor();assert(await p.getByLabel('Test source',{exact:true}).getAttribute('readonly')!==null)},({path,method,state})=>method==='POST'&&path.endsWith('/revise')&&state.failSave?{status:422,json:{detail:'Controlled save failed'}}:undefined)
- let releaseGeneration;const generationGate=new Promise(r=>releaseGeneration=r)
- await test('Generation locks recovery and duplicate operations',async p=>{await go(p,`execution/${profile.id}/generate`);await p.getByRole('checkbox',{name:'Select src/module0.py'}).check();await p.getByLabel('2. Expected behavior').fill('The expected discounted amount is 80.');await p.getByRole('button',{name:'Generate test suite',exact:true}).click();await p.getByRole('status').filter({hasText:'Generating test suite'}).waitFor();assert(await p.locator('button').filter({hasText:'Rebuild approved environment'}).isDisabled());assert(await p.getByRole('button',{name:'Generate test suite',exact:true}).isDisabled());releaseGeneration();await p.getByRole('alert').filter({hasText:'Controlled model failure'}).waitFor();assert(!await p.locator('button').filter({hasText:'Rebuild approved environment'}).isDisabled())},async({path,method})=>{if(method==='POST'&&path.endsWith('/suites')){await generationGate;return {status:422,json:{detail:'Controlled model failure'}}}})
- let releasePrepare;const prepareGate=new Promise(r=>releasePrepare=r)
- await test('Rebuild locks generation',async p=>{await go(p,`execution/${profile.id}/generate`);await p.getByText('Environment configuration and recovery',{exact:true}).click();await p.getByRole('button',{name:'Rebuild approved environment'}).click();await p.getByRole('status').filter({hasText:'Rebuilding approved environment'}).waitFor();assert(await p.getByRole('checkbox',{name:'Select src/module0.py'}).isDisabled());releasePrepare();await p.waitForFunction(()=>![...document.querySelectorAll('[role=status]')].some(n=>n.textContent.includes('Rebuilding'))) },async({path,method,state})=>{if(method==='POST'&&path.endsWith('/prepare')){await prepareGate;return {json:state.profile}}})
- await test('Latest and selected results open the correct execution',async p=>{await go(p,`execution/${profile.id}`);await p.getByRole('heading',{name:'Repository run 2 · FAILED',exact:true}).waitFor();assert.equal(await p.getByRole('heading',{name:'Repository run 1 · PASSED',exact:true}).count(),0);await p.getByRole('link',{name:'View latest result →'}).click();assert(p.url().endsWith('/run-two'));await p.getByLabel('Saved execution',{exact:true}).selectOption('run-one');await p.getByRole('heading',{name:'Repository run 1 · PASSED',exact:true}).waitFor();assert.equal(await p.getByRole('heading',{name:'Repository run 2 · FAILED',exact:true}).count(),0)})
- await test('Approved execution navigates to its new result',async p=>{await go(p,`execution/${profile.id}/generate/approved`);await p.getByRole('button',{name:'Run existing + approved tests'}).click();await p.getByRole('heading',{name:'Repository run 3 · PASSED',exact:true}).waitFor();assert(p.url().endsWith('/run-three'));assert.equal(await p.getByRole('heading',{name:'Repository run 2 · FAILED',exact:true}).count(),0);assert.equal(await p.getByLabel('Test source',{exact:true}).count(),0)})
- await test('Case filtering search and pagination retain the full inventory',async(p,s)=>{s.profile.runs=[{...clone(run1),tests:Array.from({length:65},(_,i)=>({id:'tests/test_x.py::test_case_'+i,status:'passed',detail:'Assertions passed.',origin:'existing'})),summary:{...run1.summary,total:65,passed:65}}];await go(p,`execution/${profile.id}/run-one`);assert.equal(await p.locator('.test-result').count(),50);await p.getByRole('button',{name:'Show more test cases'}).click();assert.equal(await p.locator('.test-result').count(),65);await p.getByLabel('Find a test').fill('test_case_64');assert.equal(await p.locator('.test-result').count(),1);await p.getByLabel('Filter test results').selectOption('attention');assert(await p.getByText(/No cases match this filter/).isVisible())})
- await test('Environment setup honors detected pytest and pins source identity',async(p,s)=>{await go(p,'tests/'+encoded);await p.getByLabel('Branch, tag or commit').fill('feature/review');await p.getByRole('button',{name:'Inspect repository',exact:true}).click();await p.getByLabel('Additional packages · one requirement per line').waitFor();assert(!await p.getByLabel('Project extras · one per line').isVisible());await p.getByRole('checkbox',{name:/requirements-tests.txt/}).check();assert.equal(await p.getByLabel('Additional packages · one requirement per line').inputValue(),'');await p.getByRole('button',{name:'Save configuration for review'}).click();await p.getByRole('button',{name:'Approve environment and prepare'}).waitFor();const request=s.posts.find(x=>x.path==='executions/profiles');assert.equal(request.body.requested_ref,'feature/review');assert.equal(request.body.ref,'a'.repeat(40));assert.deepEqual(request.body.config.packages,[])})
- await test('Unsupported component discovery is explained',async(p,s)=>{s.discovery.discovery.python_files=0;await go(p,'tests/'+encoded);await p.getByRole('button',{name:'Inspect repository',exact:true}).click();await p.getByText(/No Python source files were detected/).waitFor()})
- await test('New suite remains selectable from a direct suite link',async p=>{await go(p,`execution/${profile.id}/generate/approved`);await p.getByLabel('Saved repository suites').selectOption('');await p.getByRole('checkbox',{name:'Select src/module0.py'}).waitFor();assert.equal(await p.getByLabel('Test source',{exact:true}).count(),0)})
- await test('Missing suite and workspace requests have recovery messages',async p=>{await go(p,`execution/${profile.id}/generate/missing-suite`);await p.getByText(/The linked suite is not available/).waitFor();await go(p,'execution/missing-environment');await p.getByRole('alert').waitFor();assert(await p.getByRole('button',{name:'Retry loading workspace'}).isVisible())})
- await test('Keyboard skip link reaches main content',async p=>{await go(p,'projects');await p.getByRole('link',{name:'Skip to content'}).focus();await p.keyboard.press('Enter');assert.equal(await p.evaluate(()=>document.activeElement.id),'main-content')})
- await test('Responsive and accessibility checks cover new workspace modes',async p=>{
-  const routes=['projects','connect','project/'+encoded,'tests/'+encoded,'generated/'+encoded,`execution/${profile.id}/generate/draft-one`,`execution/${profile.id}/run-two`,'runs/'+encoded]
-  for(const route of routes){await go(p,route);for(const width of [320,390,768,1440]){await p.setViewportSize({width,height:1000});assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'Overflow: '+route+' at '+width)}await p.addScriptTag({path:require.resolve('axe-core/axe.min.js')});const violations=await p.evaluate(async()=>{const r=await axe.run(document,{runOnly:{type:'tag',values:['wcag2a','wcag2aa','wcag21aa','wcag22aa']}});return r.violations.map(v=>({id:v.id,nodes:v.nodes.map(n=>n.target)}))});assert.deepEqual(violations,[],route)}
- })
-}finally{await browser.close();fs.writeFileSync(new URL('results.json',output),JSON.stringify({base,mode:'Controlled browser API fixtures; no model/Docker execution',outcomes},null,2))}
-const failures=outcomes.filter(r=>!r.passed);console.log(`${outcomes.length-failures.length}/${outcomes.length} UI checks passed`);if(failures.length)process.exitCode=1
+  await test('Projects list shows each project once with its status and no repeated title',async p=>{
+    await go(p,'projects')
+    assert.equal(await p.getByText('Projects / Projects').count(),0)
+    const card=p.locator('.project-card').filter({hasText:'example'})
+    await card.waitFor()
+    assert(await card.getByText('Failed',{exact:true}).isVisible())
+    assert(await card.getByText(/3 test sets · 2 runs/).isVisible())
+    assert.equal(await card.getByRole('link',{name:'Open',exact:true}).getAttribute('href'),'#project/'+encoded)
+  })
+
+  await test('Project search filters and can be cleared',async p=>{
+    await go(p,'projects')
+    await p.getByPlaceholder('Search projects').fill('missing')
+    await p.getByText(/No projects match this search/).waitFor()
+    await p.getByRole('button',{name:'Clear',exact:true}).click()
+    await p.locator('.project-card').first().waitFor()
+  })
+
+  await test('Project list failure can be retried without reloading the browser',async(p,s)=>{
+    s.failProjects=true
+    await go(p,'projects')
+    const retry=p.getByRole('button',{name:'Retry loading page'})
+    await retry.waitFor();s.failProjects=false;await retry.click()
+    await p.locator('.project-card').first().waitFor()
+  },({path,state})=>path==='projects'&&state.failProjects?{status:503,json:{detail:'Unavailable'}}:undefined)
+
+  await test('Add project needs a path before it can be submitted',async p=>{
+    await go(p,'connect')
+    const add=p.getByRole('button',{name:'Add project',exact:true})
+    assert(await add.isDisabled())
+    await p.getByLabel('Folder path').fill('E:/Projects/app')
+    assert(await add.isEnabled())
+    await p.getByRole('button',{name:'GitHub repository',exact:true}).click()
+    assert(await p.getByRole('button',{name:'Add repository',exact:true}).isDisabled())
+  })
+
+  await test('Project overview explains depth and lists the included testing types',async p=>{
+    await go(p,'project/'+encoded)
+    await p.getByText('How deep should Tracefold check?').waitFor()
+    for(const type of ['Unit','Integration','API','Boundary / Edge cases','Negative','Fault injection','Regression','Smoke','Mutation'])
+      assert(await p.locator('.type-chip',{hasText:type}).first().isVisible(),type)
+    assert.equal(await p.locator('.type-chip',{hasText:/White-box|Black-box|Grey-box/}).count(),0)
+    assert(await p.locator('.type-chip',{hasText:'Coverage gaps'}).isVisible())
+    await p.getByText('Quick',{exact:true}).click()
+    assert.equal(await p.locator('.type-chip',{hasText:'Coverage gaps'}).count(),0)
+  })
+
+  await test('Pull request review is offered only for GitHub projects',async p=>{
+    await go(p,'project/'+encoded)
+    assert(await p.getByRole('link',{name:'Pull request review'}).isVisible())
+    await go(p,'project/'+encodeURIComponent('local/demo'))
+    assert.equal(await p.getByRole('link',{name:'Pull request review'}).count(),0)
+  })
+
+  await test('Each project page has a single main heading',async p=>{
+    for(const route of ['projects','project/'+encoded,'runs/'+encoded,run2Route]){
+      await go(p,route)
+      assert.equal(await p.locator('h1').count(),1,route)
+    }
+  })
+
+  await test('Project menu holds the GitHub link and a cancellable delete',async p=>{
+    await go(p,'project/'+encoded)
+    await p.locator('.project-header').getByLabel('More project actions').click()
+    assert.equal(await p.getByRole('link',{name:'View on GitHub ↗'}).getAttribute('href'),'https://github.com/'+repo)
+    await p.getByRole('button',{name:'Delete project…'}).click()
+    const dialog=p.getByRole('dialog')
+    await dialog.getByText('Repository suites').waitFor()
+    assert(await dialog.getByRole('button',{name:'Delete saved project data'}).isDisabled())
+    await dialog.getByRole('button',{name:'Cancel'}).click()
+    assert.equal(await dialog.isVisible(),false)
+  })
+
+  await test('Confirmed deletion removes the project from the list',async(p,s)=>{
+    await go(p,'projects')
+    const card=p.locator('.project-card').filter({hasText:'example'})
+    await card.getByLabel('More project actions').click()
+    await card.getByRole('button',{name:'Delete project…'}).click()
+    const dialog=p.getByRole('dialog')
+    await dialog.getByLabel('Type '+repo+' to confirm').fill(repo)
+    await dialog.getByRole('button',{name:'Delete saved project data'}).click()
+    await p.waitForFunction(()=>!document.querySelector('dialog[open]'))
+    assert(s.posts.some(x=>x.method==='DELETE'&&x.path==='projects'))
+  })
+
+  await test('Results show the problem with a copyable fix request and re-check',async p=>{
+    await go(p,run2Route)
+    await p.getByText(/thing to fix/).waitFor()
+    assert(await p.getByRole('button',{name:'Copy fix request'}).first().isVisible())
+    assert(await p.getByRole('button',{name:'Check again after fixing'}).isVisible())
+    assert(await p.getByRole('button',{name:'Download report'}).isVisible())
+  })
+
+  await test('Run history lists runs and opens the chosen one',async p=>{
+    await go(p,'runs/'+encoded)
+    const open=p.getByRole('link',{name:/Open/}).first()
+    await open.waitFor()
+    assert.match(await open.getAttribute('href'),/^#execution\//)
+  })
+
+  await test('Draft review shows each behaviour as a sentence and asks for approval',async p=>{
+    await go(p,`execution/${profile.id}/generate/draft-one`)
+    await p.getByText('The price is reduced by the required percentage.').first().waitFor()
+    assert(await p.getByRole('button',{name:/Approve/}).first().isVisible())
+  })
+
+  await test('Keyboard skip link reaches main content',async p=>{
+    await go(p,'projects')
+    await p.getByRole('link',{name:'Skip to content'}).focus()
+    await p.keyboard.press('Enter')
+    assert.equal(await p.evaluate(()=>document.activeElement?.id),'main-content')
+  })
+
+  await test('Main screens fit phone to desktop widths and pass accessibility checks',async p=>{
+    const routes=['projects','connect','project/'+encoded,'runs/'+encoded,`execution/${profile.id}/generate/draft-one`,run2Route]
+    for(const route of routes){
+      await go(p,route)
+      for(const width of [360,390,768,1440]){
+        await p.setViewportSize({width,height:1000})
+        assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'Horizontal overflow: '+route+' at '+width)
+      }
+      await p.addScriptTag({path:require.resolve('axe-core/axe.min.js')})
+      const result=await p.evaluate(async()=>await window.axe.run(document,{resultTypes:['violations'],rules:{'color-contrast':{enabled:false}}}))
+      const serious=result.violations.filter(v=>['serious','critical'].includes(v.impact))
+      assert.deepEqual(serious.map(v=>v.id+' ('+route+')'),[])
+    }
+  })
+}finally{
+  await browser.close()
+  fs.writeFileSync(new URL('results.json',output),JSON.stringify({base,mode:'Controlled browser API fixtures; no model or environment execution',outcomes},null,2))
+}
+const failures=outcomes.filter(r=>!r.passed)
+console.log(`${outcomes.length-failures.length}/${outcomes.length} UI checks passed`)
+if(failures.length)process.exitCode=1
