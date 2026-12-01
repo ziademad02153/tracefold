@@ -274,10 +274,10 @@ ${failing.length?`<h2>Problems to fix (${failing.length})</h2><ul>${rows}</ul>`:
         <div className="action-group" style={{marginTop:'10px'}}>
           <button className="button secondary" onClick={()=>void copyText('all',failures.map(t=>fixRequest(t,triage?.items.find(i=>t.id.endsWith('::'+i.test)))).join('\n\n---\n\n'))}>{copied==='all'?'Copied ✓':'Copy all fix requests'}</button>
         </div>
-        {manualCopy&&<div className="manual-copy"><p><strong>Copy this text</strong> (it is already selected; press Ctrl+C), then paste it into ChatGPT, Claude or your coding assistant.</p>
+        {manualCopy&&<div className="manual-copy"><p><strong>Copy this text</strong> (it is already selected; press Ctrl+C), then paste it into your AI coding assistant.</p>
           <textarea readOnly rows={12} value={manualCopy} ref={el=>{el?.focus();el?.select()}}/>
           <button className="button secondary" onClick={()=>setManualCopy('')}>Close</button></div>}
-        <p className="field-help">Paste a fix request into ChatGPT, Claude or your coding assistant. After the code is fixed, click “Check again after fixing”.</p>
+        <p className="field-help">Paste a fix request into your AI coding assistant. After the code is fixed, click “Check again after fixing”.</p>
       </section>})()}
     {run.suite_id&&<section className="surface delivery-export-card" style={{border:'1px solid var(--border)',margin:'16px 0'}}>
       <div className="section-heading">
