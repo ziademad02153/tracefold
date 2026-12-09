@@ -106,7 +106,7 @@ Tracefold was run on public Python libraries using the same steps a first-time u
 
 The failure judge reached **6 / 6 correct verdicts** on injected real defects once execution traces were added ([report](docs/validation/draft-quality-2026-11-30.md)).
 
-For C/C++ firmware, on an STM32 sample with two planted bugs (an off-by-one frame length and an "at or above" limit), both bugs were caught, no test failed falsely and the protection score reached **78%** at Quick depth ([report](docs/validation/firmware-host-2026-12-03.md)).
+For C/C++ firmware, on an STM32 sample with two planted bugs (an off-by-one frame length and an "at or above" limit), both bugs were caught, no test failed falsely and the protection score reached **78%** at Quick depth ([report](docs/validation/firmware-host-2026-12-03.md)). On [CleverCoffee](https://github.com/rancilio-pid/clevercoffee), open-source espresso-machine firmware (ESP32, C++, 13 libraries), Tracefold wrote 37 tests for the heater relay, timer and scale with **no false failures**, **99%** line coverage and a protection score of **71%** ([report](docs/validation/firmware-host-2026-12-09.md)).
 
 ## Embedded roadmap
 

@@ -11,7 +11,7 @@ import re
 from pathlib import PurePosixPath
 from time import monotonic
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 import model_settings
 from execution_core.contracts import ProviderError, report
@@ -29,6 +29,16 @@ class Case(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     name: str = Field(pattern=r'^[A-Za-z_][\w\.:]*$', max_length=200)
     description: str = Field(min_length=1, max_length=500)
+
+    @field_validator('name', mode='before')
+    @classmethod
+    def _identifier(cls, value):
+        # A model sometimes writes a scenario name as a sentence; the name only labels a test, so make it one instead of
+        # rejecting the whole file.
+        if isinstance(value, str) and not re.fullmatch(r'[A-Za-z_][\w\.:]*', value):
+            value = re.sub(r'[^\w\.:]+', '_', value.strip()).strip('_') or 'scenario'
+            value = value if re.match(r'[A-Za-z_]', value) else '_' + value
+        return value[:200] if isinstance(value, str) else value
 
 
 def scenario_name(name):
@@ -385,7 +395,9 @@ FAMILY_NOTES = {
                 'fakes (for example analogRead_fake.return_val = 700; millis_fake.return_val = 1000; digitalWrite_fake.arg1_val). '
                 'Serial is a test double: everything printed is in Serial.output (std::string, println adds "\\r\\n"); queue input '
                 'with Serial.input = "...". Call setup() and loop() directly as many times as needed; declare them as `void setup(); void loop();`. '
-                'Serial keeps its contents between calls within one test.'),
+                'Serial keeps its contents between calls within one test. LittleFS, SPIFFS and SD keep files in memory: put a file '
+                'with LittleFS.files["/cfg.json"] = "..." and read what the module wrote the same way; LittleFS.failMount = true '
+                'makes begin() fail. ArduinoOTA keeps the callbacks the module registers (ArduinoOTA.errorCallback(OTA_END_ERROR)).'),
     'esp32': ('ESP-IDF and FreeRTOS functions are fakes; set their return values (for example gpio_get_level_fake.return_val = 1, '
               'xQueueReceive_fake.return_val = pdTRUE). Never rely on real tasks running.'),
     'generic': 'Hardware and other modules are fakes; registers accessed through fixed addresses are ordinary memory that starts at zero.',
@@ -395,13 +407,14 @@ SYSTEM_PROMPT = (
     'You are a principal embedded test engineer. Write a rigorous host unit-test file for ONE firmware module of a real product '
     '(appliances, electronics, robots), derived from its intended behaviour (comments, names, constants, header documentation), '
     'not from whatever the code happens to do. The module is compiled on a PC with every function it calls outside itself '
-    'replaced by an FFF fake; the exact fake declarations are given in fakes_header. '
+    'replaced by a fake (FFF for C functions; recording fakes for C++ classes, see the file format rules); the exact fakes '
+    'are given in fakes_header. '
     'Cover: (1) normal behaviour of every public function; (2) boundaries and invalid input: limits exactly at, below and above, '
     'zero, negative, maximum values, NULL pointers where the code checks for them, sensor faults (fake returns an error code or '
     'out-of-range value), timeouts (fake time functions return increasing values); (3) state machines and sequences across calls '
     '(init, run, error, recovery), and interrupt handlers called directly. The number of tests follows the module: a tiny helper '
     'needs a few, a state machine needs many. No padding, no duplicates. '
-    'FAKES: a fake named f has f_fake.call_count, f_fake.arg0_val (last call), f_fake.arg0_history[i], f_fake.return_val, '
+    'C FUNCTION FAKES: a fake named f has f_fake.call_count, f_fake.arg0_val (last call), f_fake.arg0_history[i], f_fake.return_val, '
     'SET_RETURN_SEQ(f, array, length) for successive return values, and f_fake.custom_fake = my_function for behaviour (my_function '
     'must have exactly the faked signature). All fakes and registers are reset before every test automatically and every test '
     'runs in its own process, so module state (static variables) starts fresh in every test. Never redeclare or redefine a '
@@ -451,12 +464,22 @@ GTEST_RULES = (
     ' FILE FORMAT (C++, GoogleTest): #include <gtest/gtest.h>, the module\'s own header(s) by file name, and "tf_fakes.h". '
     'Write tests as TEST(SuiteName, TestName) { ... } (TEST_F with a fixture class is allowed). No main(). Use EXPECT_EQ, '
     'EXPECT_TRUE/FALSE, EXPECT_NEAR, EXPECT_STREQ, ASSERT_* when later steps depend on it. Wrap a brace list or a template type with '
-    'commas in parentheses inside EXPECT_ macros. Scenario names are "SuiteName.TestName".')
+    'commas in parentheses inside EXPECT_ macros. Scenario names are "SuiteName.TestName". '
+    'C++ FAKES: classes, methods and free functions the module uses from OTHER files are recording fakes, listed by signature '
+    'in the comment at the top of fakes_header. They have NO name_fake struct: never write X_fake or X_method_fake, never write '
+    'a Mock class, and never subclass, redeclare or redefine a faked class. Create objects of a faked class the normal way '
+    '(a local `Pin p(4, Pin::OUT);` or `new ZACwire(4, 306)`); the constructor and every method only record the call. In a '
+    'test: tf::calls("Class::method") is the number of calls; tf::arg<T>("Class::method", i) is argument i of the last call, '
+    'T being the parameter type without const or &; tf::returns("Class::method", value) sets what every later call returns, '
+    'with value of the exact return type (25.0f for float, 5L for long, true for bool; for a method that returns a reference '
+    'or pointer, pass a pointer to an object the test owns). Use the full signature as the name only to tell overloads apart. '
+    'When the module takes an object of a faked class (Config&, Pin*), pass a real object of that class and set its results '
+    'with tf::returns. Plain C functions from other files keep the f_fake form.')
 
 REPAIR_INSTRUCTION = (
     'Some tests in your file are broken in their own code, so they say nothing about the firmware. The exact compiler, linker or '
     'runner message is given. Typical causes: a function, type, macro, register or fake name that does not exist (use only names '
-    'from the module, its headers and fakes_header), a wrong signature, a missing include, a custom fake with the wrong signature, '
+    'from the module, its headers and fakes_header; a C++ class from another file has no X_fake, use tf::returns/tf::calls), a wrong signature, a missing include, a custom fake with the wrong signature, '
     'or code that waits forever because the test never set the flag/time it waits for. Fix ONLY the broken tests. Keep every '
     'other test byte-for-byte identical. Never weaken or change an expected value just to make a test pass; if the intended '
     'behaviour cannot be tested correctly, remove that test and its scenario. Return the complete file in the same JSON schema.')
@@ -648,6 +671,9 @@ def _assess(snapshot, config, path, module, code, outcome, policy, tracer=None):
 def _first_error(log, path):
     name = PurePosixPath(path).name
     for line in log.splitlines():
+        if 'undefined reference' in line or 'multiple definition' in line:
+            return 'uses something the module keeps private or does not have: ' + line.split(name + ':')[-1].strip()[:180]
+    for line in log.splitlines():
         if 'error' in line:
             return line.split(name + ':')[-1].strip()[:200]
     return _summary(log)
@@ -655,16 +681,27 @@ def _first_error(log, path):
 
 def _compiler_lines(log, path):
     name = PurePosixPath(path).name
-    return {int(n) for n in re.findall(r'(?:^|/)' + re.escape(name) + r':(\d+):(?:\d+:)? (?:fatal )?error', log, re.M)}
+    # Compiler errors, and linker errors that name the test line (a test calling a function that is static in the module).
+    return {int(n) for n in re.findall(r'(?:^|/)' + re.escape(name) + r':(\d+):(?:\d+:)? (?:(?:fatal )?error|undefined reference|'
+                                       r'multiple definition)', log, re.M)}
 
 
 MAX_CORRECTION_ROUNDS = 2
 
 
+SETUP_RULE = ('The test itself is set up wrong (see the reviewer note: a fake, register or earlier call it needs is missing). Keep its '
+              'purpose and expected result, and fix only the setup so the code really reaches the situation the test name describes.')
+
+
 def _wrong(verdicts):
-    """Failures the judge is sure come from the test, with a documented rule to back it."""
-    return [v for v in verdicts if v['verdict'] == 'wrong_expectation' and v['confidence'] == 'high'
-            and v.get('requirement', '').strip().lower() not in ('', 'none found', 'none')]
+    """Failures the judge is sure come from the test. With a documented rule the test is corrected to that rule; without one
+    the mistake is in the test's own setup (a fake left at zero, a missing earlier call), which is corrected the same way."""
+    picked = []
+    for v in verdicts:
+        if v['verdict'] == 'wrong_expectation' and v['confidence'] == 'high':
+            rule = v.get('requirement', '').strip()
+            picked.append(v if rule.lower() not in ('', 'none found', 'none', 'n/a') else {**v, 'requirement': SETUP_RULE})
+    return picked
 
 
 def self_check(snapshot, config, path, module, code, trial, repair, policy, correct=None, tracer=None):
@@ -843,6 +880,9 @@ def _test_path(directory, module, key, suffix=''):
     return f'{directory}/test_{stem}{suffix}_{key[:6]}{ext}'
 
 
+QUICK_COVERAGE_FLOOR = 50
+
+
 def _shard(snapshot, config, environment, module, intent, key, directory, policy, trial, quick, tracer=None):
     started = monotonic()
     messages = _messages(snapshot, config, environment, module, intent)
@@ -862,7 +902,10 @@ def _shard(snapshot, config, environment, module, intent, key, directory, policy
         extra = _complete_edges(snapshot, config, policy, trial, messages, module, code, directory, key, tracer)
         if extra:
             files.append(extra[0]); scenarios += extra[1]; records.append(extra[2])
-    if trial is not None and not quick and record and record.get('coverage') and record['coverage'].get('lines_missing'):
+    # Thorough depth always completes coverage; Quick does too when the first draft reaches less than half of the file (the model
+    # sometimes returns only a few tests for a file with many public functions).
+    thin = (record or {}).get('coverage') and record['coverage'].get('percent', 100) < QUICK_COVERAGE_FLOOR
+    if trial is not None and (not quick or thin) and record and record.get('coverage') and record['coverage'].get('lines_missing'):
         extra = _complete_coverage(snapshot, config, policy, trial, messages, module, code, record['coverage']['lines_missing'], directory, key, tracer)
         if extra:
             files.append(extra[0]); scenarios += extra[1]; records.append(extra[2])
@@ -940,7 +983,8 @@ def _complete_coverage(snapshot, config, policy, trial, messages, module, code, 
         extra = finalize(path, extra, record)
         record['purpose'] = 'coverage completion: paths the first draft never ran'
         return {'path': path, 'content': extra}, [{'name': n, 'description': descriptions.get(n) or _describe(n)} for n in test_names(extra)], record
-    except ProviderError:
+    except ProviderError as error:
+        report('coverage', f'Tests for unreached parts of {PurePosixPath(module["id"]).name} were left out: {str(error)[:300]}')
         return None
 
 

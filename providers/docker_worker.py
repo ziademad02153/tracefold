@@ -59,9 +59,9 @@ def remove(kind, name):
         pass
 
 
-def run_args(name, network='none', readonly=True, memory='1g', pids=128, tmp='rw,nosuid,size=256m'):
+def run_args(name, network='none', readonly=True, memory='1g', pids=128, tmp='rw,nosuid,size=256m', cpus=2):
     args = ['docker','run','--name',name,'--pull=never','--network='+network,
-            '--cap-drop=ALL','--security-opt=no-new-privileges','--memory='+memory,'--cpus=2',
+            '--cap-drop=ALL','--security-opt=no-new-privileges','--memory='+memory,'--cpus='+str(cpus),
             '--pids-limit='+str(pids),'--log-driver=none','--tmpfs','/tmp:'+tmp]
     if readonly:
         args.append('--read-only')

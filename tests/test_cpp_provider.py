@@ -12,6 +12,7 @@ from pathlib import Path
 from execution_core.contracts import ProviderError, Snapshot
 from providers import cpp_generation as gen
 from providers import cpp_mutation as mut
+from providers import cpp_repository
 from providers.cpp_harness import declared_prototypes, drop_name  # noqa: F401  (import check of the harness module)
 from providers.cpp_repository import CHostProvider, detect_family, is_test_path, is_vendor
 
@@ -87,6 +88,8 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(gen.scenario_name('Bounce2.Bounce.Update.Rises'), 'Update.Rises')
         self.assertEqual(gen.scenario_name('Ns::Suite.Test'), 'Suite.Test')
         self.assertEqual(gen.scenario_name('test_plain'), 'test_plain')
+        # A scenario name written as a sentence becomes a name instead of losing the whole file.
+        self.assertEqual(gen.Case(name='Sensor init sets pin', description='d').name, 'Sensor_init_sets_pin')
 
     def test_built_in_standins_and_chip_guard(self):
         from providers.cpp_standins import STM32_HAL, chip_guard_choice, standin
@@ -161,6 +164,9 @@ class TestFileTests(unittest.TestCase):
     def test_compiler_errors_point_at_tests(self):
         log = 'tracefold_tests/t.c:12:5: error: unknown type name'
         self.assertEqual(gen.tests_at_lines(UNITY_FILE, gen._compiler_lines(log, 'tracefold_tests/t.c')), {'test_no_assert'})
+        # A test calling a function that is static in the module fails at link time; only that test is blamed.
+        link = '/usr/bin/ld: tracefold_tests/t.c:12: undefined reference to `set_heater\'\ncollect2: error: ld returned 1 exit status'
+        self.assertEqual(gen._compiler_lines(link, 'tracefold_tests/t.c'), {12})
 
     def test_validation_requires_module_marker_and_assertions(self):
         root, snapshot = project({'src/heater.c': 'void heater_update(int d) {}\n'})
@@ -224,12 +230,16 @@ class TestFileTests(unittest.TestCase):
         self.assertIn('steps skipped', result)
         self.assertNotIn('step 500\n', result)
 
-    def test_only_sure_documented_wrong_expectations_are_corrected(self):
+    def test_only_sure_wrong_expectations_are_corrected(self):
         verdicts = [{'test': 'a', 'verdict': 'wrong_expectation', 'confidence': 'high', 'requirement': 'length is 1..16'},
                     {'test': 'b', 'verdict': 'wrong_expectation', 'confidence': 'high', 'requirement': 'none found'},
                     {'test': 'c', 'verdict': 'wrong_expectation', 'confidence': 'medium', 'requirement': 'length is 1..16'},
                     {'test': 'd', 'verdict': 'code_bug', 'confidence': 'high', 'requirement': 'length is 1..16'}]
-        self.assertEqual([v['test'] for v in gen._wrong(verdicts)], ['a'])
+        picked = gen._wrong(verdicts)
+        self.assertEqual([v['test'] for v in picked], ['a', 'b'])
+        # Without a documented rule the mistake is in the test's setup, and only the setup is corrected.
+        self.assertEqual(picked[0]['requirement'], 'length is 1..16')
+        self.assertEqual(picked[1]['requirement'], gen.SETUP_RULE)
 
 
 class MutationTests(unittest.TestCase):
@@ -312,9 +322,9 @@ class HarnessRunTests(unittest.TestCase):
         root, snapshot = project({
             'inc/Pin.h': '#pragma once\nclass Pin {\npublic:\n    enum Mode { IN, OUT };\n    Pin(int n, Mode m);\n    void write(bool v) const;\n'
                          '    int read();\n    static long now();\n};\nclass Led { public: virtual void on() = 0; virtual void set(bool s); '
-                         'virtual ~Led() = default; };\nnamespace hw { int scale(int v); }\n',
+                         'virtual ~Led() = default; };\nnamespace hw { int scale(int v); void logf(const char *f, ...); }\n',
             'src/Relay.cpp': '#include "Pin.h"\nclass Relay { public: explicit Relay(Pin& p) : p_(p) {} void on() const; int level(); Pin& p_; };\n'
-                             'void Relay::on() const { p_.write(true); }\nint Relay::level() { return p_.read() * 2 + hw::scale(3) + (int)Pin::now(); }\n'
+                             'void Relay::on() const { p_.write(true); }\nint Relay::level() { hw::logf("level %d", 3); return p_.read() * 2 + hw::scale(3) + (int)Pin::now(); }\n'
                              'struct Green : Led { void on() override { set(true); } };\nvoid green_on() { Green g; g.on(); }\n',
         })
         test = ('/* tracefold-module: src/Relay.cpp */\n#include "unity.h"\n#include "Pin.h"\n#include "tf_fakes.h"\n'
@@ -324,7 +334,8 @@ class HarnessRunTests(unittest.TestCase):
                 '  TEST_ASSERT_EQUAL(1, tf::calls("Pin::write")); TEST_ASSERT_TRUE(tf::arg<bool>("Pin::write", 0));\n'
                 '  TEST_ASSERT_EQUAL(4, tf::arg<int>("Pin::Pin", 0)); }\n'
                 'void test_level_uses_results(void) { Pin pin(1, Pin::IN); Relay r(pin); tf::returns("Pin::read", 21); tf::returns("hw::scale", 1);\n'
-                '  tf::returns("Pin::now", 5L); TEST_ASSERT_EQUAL(48, r.level()); }\n'
+                '  tf::returns("Pin::now", 5L); TEST_ASSERT_EQUAL(48, r.level());\n'
+                '  TEST_ASSERT_EQUAL(1, tf::calls("hw::logf")); TEST_ASSERT_EQUAL_STRING("level %d", tf::arg<const char *>("hw::logf", 0)); }\n'
                 'void test_reset_between_tests(void) { TEST_ASSERT_EQUAL(0, tf::calls("Pin::write")); green_on(); TEST_ASSERT_EQUAL(1, tf::calls("Led::set")); }\n')
         config = {'component_root': '.', 'family': 'generic', 'c_std': 'gnu11', 'cxx_std': 'gnu++17', 'include_dirs': ['inc'],
                   'vendor_include_dirs': [], 'defines': [], 'test_timeout': 3, 'memory_check': True}
@@ -337,6 +348,40 @@ class HarnessRunTests(unittest.TestCase):
                              str({k: v for k, v in unit.items() if k != 'build'})[:3000])
             self.assertIn('Pin::write(bool) const', unit['build']['fakes']['methods'])
             self.assertEqual(unit['build']['fakes']['unresolved'], [])
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_arduino_sketch_with_files_and_cxx_globals(self):
+        # Like an ESP32 appliance: a header uses String without including Arduino.h, settings are saved to flash files,
+        # a C++ global and a const version string live in other files.
+        root, snapshot = project({
+            'src/Settings.h': '#pragma once\nextern bool busy;\nstruct Settings { String name; int save(const __FlashStringHelper *tag); };\n',
+            'src/Settings.cpp': '#include "Settings.h"\n#include <LittleFS.h>\nextern const char version[8];\n'
+                                'int Settings::save(const __FlashStringHelper *tag) {\n  if (busy || !LittleFS.begin()) return -1;\n'
+                                '  File f = LittleFS.open("/cfg.txt", "w");\n  f.print(tag); f.write((uint8_t)\':\'); f.print(name); f.print(version);\n'
+                                '  f.close();\n  return (int)LittleFS.open("/cfg.txt").size();\n}\n',
+            '.git/HEAD': 'ref: refs/heads/main\n',
+        })
+        test = ('/* tracefold-module: src/Settings.cpp */\n#include "unity.h"\n#include "Settings.h"\n#include "tf_fakes.h"\n'
+                'void setUp(void) { tf_reset_fakes(); LittleFS.files.clear(); busy = false; }\nvoid tearDown(void) {}\n'
+                'void test_saved_to_flash(void) { Settings s; s.name = "espresso"; TEST_ASSERT_EQUAL(10, s.save(F("n")));\n'
+                '  TEST_ASSERT_EQUAL_STRING("n:espresso", LittleFS.files["/cfg.txt"].c_str()); }\n'
+                'void test_busy_refuses(void) { busy = true; Settings s; TEST_ASSERT_EQUAL(-1, s.save(F("n"))); TEST_ASSERT_FALSE(LittleFS.exists("/cfg.txt")); }\n')
+        config = {'component_root': '.', 'family': 'arduino', 'c_std': 'gnu11', 'cxx_std': 'gnu++17', 'include_dirs': ['src'],
+                  'vendor_include_dirs': [], 'defines': [], 'test_timeout': 3, 'memory_check': True}
+        try:
+            archive = cpp_repository.source_archive(snapshot)
+            import tarfile
+            with tarfile.open(archive) as tar:
+                names = tar.getnames()
+            self.assertIn('src/Settings.cpp', names)
+            self.assertFalse([n for n in names if n.startswith('.git')])
+            provider = CHostProvider()
+            job = provider._job(config, {}, 'run', units=[{'module': 'src/Settings.cpp', 'tests': [{'path': 't/test_settings.cpp', 'content': test}]}])
+            unit = provider._run(snapshot, job, seconds=300)['units'][0]
+            self.assertEqual({t['name']: t['status'] for t in unit['tests']}, {'test_saved_to_flash': 'passed', 'test_busy_refuses': 'passed'},
+                             str({k: v for k, v in unit.items() if k != 'build'})[:3000])
+            self.assertEqual({v['name'] for v in unit['build']['fakes']['variables']}, {'busy', 'version'})
         finally:
             shutil.rmtree(root, ignore_errors=True)
 

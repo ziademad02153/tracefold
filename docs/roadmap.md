@@ -40,6 +40,8 @@ Available for trial in the app. Choose a firmware folder or repository and Trace
 | AI-written tests with trial run, build repair, failure judging backed by line-by-line gdb traces, correction against documented rules, removal of tests that stay wrong | Done |
 | Protection score: planted mistakes in the firmware (operators, limits, bit masks, removed calls) | Done |
 | Static checks (cppcheck) and undefined-behaviour notes shown on the results page | Done |
+| Arduino / ESP32 appliance firmware: C++ classes from other files faked with recorded calls, PlatformIO libraries, files in flash, over-the-air updates ([CleverCoffee results](validation/firmware-host-2026-12-09.md)) | Done |
+| Tests in 32-bit mode, so time counters wrap around as they do on the chip | Open |
 | Acceptance on a real company firmware module | Open |
 
 ## Phase 3: Team service

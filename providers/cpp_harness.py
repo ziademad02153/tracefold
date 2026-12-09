@@ -395,6 +395,9 @@ ARDUINO_CORE_H = r'''/* Tracefold stand-in for the Arduino / ESP32 Arduino core 
 #include <iterator>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
+#include <functional>
+#include <memory>
 #include <map>
 #include <string>
 #include <type_traits>
@@ -536,9 +539,18 @@ private:
 };
 typedef String StringSumHelper;
 
+class Print;
+class Printable {
+public:
+    virtual ~Printable() = default;
+    virtual size_t printTo(Print &p) const = 0;
+};
+
 class Print {
 public:
     virtual ~Print() = default;
+    size_t print(const Printable &x) { return x.printTo(*this); }
+    size_t println(const Printable &x) { size_t n = x.printTo(*this); return n + println(); }
     virtual size_t write(uint8_t c) = 0;
     virtual size_t write(const uint8_t *b, size_t n) { size_t k = 0; while (n--) k += write(*b++); return k; }
     size_t write(const char *s) { return s ? write((const uint8_t *)s, std::strlen(s)) : 0; }
@@ -733,8 +745,11 @@ public:
     void setNoDelay(bool) {}
     WiFiClient available() { WiFiClient c = pending; pending = WiFiClient(); return c; }
     WiFiClient accept() { return available(); }
+    bool hasClient() { return pending.connected(); }
+    operator bool() { return true; }
     void stop() {}
     void end() {}
+    void close() {}
 };
 
 typedef enum { WL_IDLE_STATUS = 0, WL_NO_SSID_AVAIL = 1, WL_SCAN_COMPLETED = 2, WL_CONNECTED = 3, WL_CONNECT_FAILED = 4,
@@ -843,9 +858,112 @@ public:
     void restart() { restarted = true; }
 };
 extern EspClass ESP;
+
+/* Flash file systems (LittleFS, SPIFFS, SD) kept in memory: a test can put a file with FS::files["/name"] = "..." and read
+   what the module wrote the same way. */
+namespace fs {
+enum SeekMode { SeekSet = 0, SeekCur = 1, SeekEnd = 2 };
+class File : public Stream {
+public:
+    File() = default;
+    File(std::string *data, std::string path, bool writing) : data_(data), path_(std::move(path)), writing_(writing) {}
+    size_t write(uint8_t c) override { if (!data_ || !writing_) return 0; data_->insert(pos_++, 1, (char)c); return 1; }
+    size_t write(const uint8_t *b, size_t n) override { size_t k = 0; while (n--) k += write(*b++); return k; }
+    using Print::write;
+    int available() override { return data_ ? (int)(data_->size() - pos_) : 0; }
+    int read() override { return available() > 0 ? (unsigned char)(*data_)[pos_++] : -1; }
+    int peek() override { return available() > 0 ? (unsigned char)(*data_)[pos_] : -1; }
+    size_t read(uint8_t *buf, size_t n) { return readBytes(buf, n); }
+    bool seek(uint32_t p, SeekMode mode = SeekSet) {
+        if (!data_) return false;
+        size_t target = mode == SeekSet ? p : mode == SeekCur ? pos_ + p : data_->size() + p;
+        if (target > data_->size()) return false;
+        pos_ = target; return true;
+    }
+    size_t position() const { return pos_; }
+    size_t size() const { return data_ ? data_->size() : 0; }
+    void close() { data_ = nullptr; }
+    const char *path() const { return path_.c_str(); }
+    const char *name() const { size_t at = path_.rfind('/'); return path_.c_str() + (at == std::string::npos ? 0 : at + 1); }
+    bool isDirectory() const { return false; }
+    File openNextFile() { return File(); }
+    operator bool() const { return data_ != nullptr; }
+private:
+    std::string *data_ = nullptr;
+    std::string path_;
+    bool writing_ = false;
+    size_t pos_ = 0;
+};
+class FS {
+public:
+    std::map<std::string, std::string> files;
+    bool mounted = false, failMount = false;
+    bool begin(bool = false, const char * = "/", uint8_t = 10, const char * = nullptr) { mounted = !failMount; return mounted; }
+    void end() { mounted = false; }
+    bool format() { files.clear(); return true; }
+    File open(const char *path, const char *mode = "r", bool create = false) {
+        std::string m = mode ? mode : "r";
+        if (m[0] == 'r' && m.find('+') == std::string::npos) {
+            auto it = files.find(path);
+            return it == files.end() ? File() : File(&it->second, path, false);
+        }
+        std::string &data = files[path];
+        if (m[0] == 'w') data.clear();
+        File f(&data, path, true);
+        if (m[0] == 'a') f.seek(0, SeekEnd);
+        return f;
+    }
+    File open(const String &path, const char *mode = "r", bool create = false) { return open(path.c_str(), mode, create); }
+    bool exists(const char *path) const { return files.count(path) > 0; }
+    bool exists(const String &path) const { return exists(path.c_str()); }
+    bool remove(const char *path) { return files.erase(path) > 0; }
+    bool remove(const String &path) { return remove(path.c_str()); }
+    bool rename(const char *a, const char *b) { auto it = files.find(a); if (it == files.end()) return false; files[b] = it->second; files.erase(a); return true; }
+    bool mkdir(const char *) { return true; }
+    bool rmdir(const char *) { return true; }
+    size_t totalBytes() const { return 1500000; }
+    size_t usedBytes() const { size_t n = 0; for (auto &f : files) n += f.second.size(); return n; }
+};
+}
+using fs::File;
+using fs::FS;
+using fs::SeekMode;
+using fs::SeekSet;
+using fs::SeekCur;
+using fs::SeekEnd;
+extern fs::FS LittleFS, SPIFFS, SD;
+
+/* Over-the-air updates: the module's callbacks are kept, so a test can call them (ArduinoOTA.endCallback() and so on). */
+typedef enum { OTA_AUTH_ERROR, OTA_BEGIN_ERROR, OTA_CONNECT_ERROR, OTA_RECEIVE_ERROR, OTA_END_ERROR } ota_error_t;
+class ArduinoOTAClass {
+public:
+    std::function<void()> startCallback, endCallback;
+    std::function<void(unsigned int, unsigned int)> progressCallback;
+    std::function<void(ota_error_t)> errorCallback;
+    String hostname, password;
+    uint16_t port = 3232;
+    bool started = false;
+    unsigned handled = 0;
+    ArduinoOTAClass &onStart(std::function<void()> f) { startCallback = f; return *this; }
+    ArduinoOTAClass &onEnd(std::function<void()> f) { endCallback = f; return *this; }
+    ArduinoOTAClass &onProgress(std::function<void(unsigned int, unsigned int)> f) { progressCallback = f; return *this; }
+    ArduinoOTAClass &onError(std::function<void(ota_error_t)> f) { errorCallback = f; return *this; }
+    ArduinoOTAClass &setHostname(const char *h) { hostname = h; return *this; }
+    ArduinoOTAClass &setPassword(const char *p) { password = p; return *this; }
+    ArduinoOTAClass &setPasswordHash(const char *p) { password = p; return *this; }
+    ArduinoOTAClass &setPort(uint16_t p) { port = p; return *this; }
+    ArduinoOTAClass &setRebootOnSuccess(bool) { return *this; }
+    ArduinoOTAClass &setMdnsEnabled(bool) { return *this; }
+    String getHostname() { return hostname; }
+    int getCommand() { return 0; }
+    void begin() { started = true; }
+    void end() { started = false; }
+    void handle() { ++handled; }
+};
+extern ArduinoOTAClass ArduinoOTA;
 '''
 ARDUINO_CPP = ('#include "Arduino.h"\nHardwareSerial Serial, Serial1, Serial2;\nTwoWire Wire, Wire1;\nSPIClass SPI;\n'
-               'WiFiClass WiFi;\nEEPROMClass EEPROM;\nEspClass ESP;\n'
+               'WiFiClass WiFi;\nEEPROMClass EEPROM;\nEspClass ESP;\nfs::FS LittleFS, SPIFFS, SD;\nArduinoOTAClass ArduinoOTA;\n'
                'long map(long x, long a, long b, long c, long d) { return b == a ? c : (x - a) * (d - c) / (b - a) + c; }\n'
                '/* Repeatable random numbers, so test results do not change between runs. */\n'
                'static unsigned long tf_seed = 1;\nstatic long tf_next(void) { tf_seed = tf_seed * 1103515245ul + 12345ul; return (long)((tf_seed >> 16) & 0x7fff); }\n'
@@ -873,11 +991,12 @@ def write_shims(job):
         (WORK / 'support' / 'tf_avr.c').write_text(AVR_C)
     if family == 'arduino':
         (SHIM / 'family' / 'Arduino.h').write_text(ARDUINO_H)
+        (SHIM / 'tf_arduino_first.h').write_text('#ifdef __cplusplus\n#include "Arduino.h"\n#endif\n')
         (SHIM / 'family' / 'tf_arduino_core.h').write_text(ARDUINO_CORE_H)
         # Core headers a sketch may include by name; all of them are provided by the Arduino.h stand-in.
         for name in ('WProgram.h', 'WString.h', 'Print.h', 'Stream.h', 'HardwareSerial.h', 'Wire.h', 'SPI.h', 'WiFi.h', 'WiFiClient.h',
                      'WiFiServer.h', 'IPAddress.h', 'Client.h', 'EEPROM.h', 'Preferences.h', 'Esp.h', 'pgmspace.h', 'avr/pgmspace.h',
-                     'esp32-hal.h', 'esp32-hal-gpio.h'):
+                     'esp32-hal.h', 'esp32-hal-gpio.h', 'FS.h', 'LittleFS.h', 'SPIFFS.h', 'SD.h', 'ArduinoOTA.h'):
             (SHIM / 'family' / name).parent.mkdir(parents=True, exist_ok=True)
             (SHIM / 'family' / name).write_text('#pragma once\n#include "Arduino.h"\n')
         (WORK / 'support' / 'tf_arduino.cpp').write_text(ARDUINO_CPP)
@@ -926,6 +1045,10 @@ def include_flags(job, module_dir=None):
         flags.append('-idirafter/usr/lib/avr/include')
     flags += ['-D' + d for d in job.get('defines', [])]
     flags += ['-include', str(SHIM / 'tracefold_host.h')]
+    if job.get('family') == 'arduino':
+        # The Arduino build brings Arduino.h into every C++ file through the framework headers, so project headers
+        # may use String or F() without including it themselves.
+        flags += ['-include', str(SHIM / 'tf_arduino_first.h')]
     return flags
 
 
@@ -1213,8 +1336,13 @@ def split_signature(signature):
         parts.append(current.strip())
     if parts == ['void']:
         parts = []
+    variadic = bool(parts) and parts[-1] == '...'
+    if variadic:
+        parts = parts[:-1]
     if any('...' in p for p in parts):
         return None
+    if variadic:
+        parts.append('...')
     head_end = name.find('operator')
     head = name if head_end < 0 else name[:head_end]
     cut, depth = -1, 0
@@ -1236,8 +1364,12 @@ def cxx_fake(signature, form):
     scope, member, params, quals = split
     if '<' in scope:
         return None
+    # printf-style functions: the fixed arguments are recorded, the variable ones are accepted and ignored.
+    variadic = bool(params) and params[-1] == '...'
+    params = params[:-1] if variadic else params
     label = re.sub(r'\[abi:[^\]]*\]', '', signature).replace('\\', '\\\\').replace('"', '\\"')
     args = ', '.join(f'tf_id<{p}> a{i}' for i, p in enumerate(params))
+    args += (', ...' if params else '...') if variadic else ''
     record = f'tf::record("{label}"' + ''.join(f', a{i}' for i in range(len(params))) + ');'
     declvals = ', '.join(f'std::declval<{p}>()' for p in params)
     owner = re.sub(r'<.*>$', '', scope).split('::')[-1] if scope else ''
@@ -1304,6 +1436,19 @@ class Unit:
             self.log.append(f'$ compile {Path(str(source)).name}\n' + out)
         return code == 0, out
 
+    def all_missing_headers(self):
+        """Every header the module (and the headers it reaches) includes but nobody has, found in one pass: the compiler
+        stops at the first missing header, while -MM -MG lists them all as dependencies and carries on."""
+        args = compiler(self.source, self.job) + BASE_FLAGS + include_flags(self.job, self.module_dir) + ['-MM', '-MG', '-w', str(self.source)]
+        code, out, _ = sh(args, timeout=120)
+        names = set()
+        for token in out.replace('\\\n', ' ').split()[1:]:
+            if token.endswith(':') or not token.lower().endswith(('.h', '.hpp', '.hh', '.hxx', '.inc')):
+                continue
+            if not token.startswith('/') and not (self.module_dir / token).exists():
+                names.add(token)
+        return names
+
     def link(self, objects, output):
         linker = 'g++' if self.cxx else 'gcc'
         libs = ['-lgtest', '-lgmock', '-pthread'] if self.uses_gtest else []
@@ -1366,15 +1511,23 @@ class Unit:
                   '#include <stdint.h>', '#include <stddef.h>', *includes, '#include "fff.h"',
                   '#ifdef __cplusplus', '#include "tf_cxx_fakes.h"', '#endif', *listed,
                   '#ifdef __cplusplus', 'extern "C" {', '#endif', *typedefs, *decls]
-        for name, (vtype, suffix) in variables.items():
-            header.append(f'extern {vtype} {name}{suffix};' + (f'  /* real data, linked from {real[name]} */' if name in real else ''))
-        header += ['void tf_reset_fakes(void);', '#ifdef __cplusplus', '}', '#endif', '#endif', '']
+        # A global variable has the same symbol in C and C++, but its declaration must match the project's own: inside the
+        # extern "C" block for a C module, outside it for a C++ module.
+        variable_lines = [f'extern {vtype} {name}{suffix};' + (f'  /* real data, linked from {real[name]} */' if name in real else '')
+                          for name, (vtype, suffix) in variables.items()]
+        cxx_module = self.source.suffix not in C_EXT
+        header += ([] if cxx_module else variable_lines) + ['void tf_reset_fakes(void);', '#ifdef __cplusplus', '}', '#endif']
+        header += (variable_lines if cxx_module else []) + ['#endif', '']
         (self.dir / 'tf_fakes.h').write_text('\n'.join(header))
         body = ['#include "tf_fakes.h"', 'DEFINE_FFF_GLOBALS;', *defs]
         for name, (vtype, suffix) in variables.items():
             # Weak, so a test that defines the same variable itself (for example a HAL handle) still links.
             if name not in real:
-                body.append(f'__attribute__((weak)) {vtype} {name}{suffix};')
+                if cxx_module and re.search(r'\bconst\b', vtype) and not re.search(r'\*\s*$', vtype):
+                    # In C++ a const global is private to its file unless it is extern, and it must be given a value.
+                    body.append(f'__attribute__((weak)) extern {vtype} {name}{suffix} = {{}};')
+                else:
+                    body.append(f'__attribute__((weak)) {vtype} {name}{suffix};')
         body.append('void tf_reset_fakes(void) {')
         body += [f'    RESET_FAKE({n});' for n in functions if n not in unresolved]
         body += ['    FFF_RESET_HISTORY();'] + (['    tf::reset();'] if self.source.suffix not in C_EXT else []) + ['}', '']
@@ -1734,7 +1887,10 @@ def probe_unit(job, spec, index):
     module_obj = unit.dir / 'module.o'
     ok, out = unit.compile(unit.source, module_obj)
     if not ok:
-        return {'module': spec['module'], 'ok': False, 'log': tail(out, 6000), 'missing_headers': sorted(set(MISSING_HEADER.findall(out)))}
+        missing = set(MISSING_HEADER.findall(out))
+        if missing:
+            missing |= unit.all_missing_headers()
+        return {'module': spec['module'], 'ok': False, 'log': tail(out, 6000), 'missing_headers': sorted(missing)}
     externals, _ = unit.externals(module_obj, support)
     fakes = unit.make_fakes(externals)
     code, text, _ = sh(['gcc' if not unit.cxx else 'g++', '-c', '-w', '-I' + str(FFF), '-I' + str(unit.dir), *include_flags(job, unit.module_dir),
@@ -1966,7 +2122,10 @@ def main():
     action = job['action']
     try:
         if action == 'probe':
-            result = {'units': [probe_unit(job, spec, i) for i, spec in enumerate(job['units'])]}
+            # Each unit builds in its own folder, so several can build at once.
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=max(1, int(job.get('workers', 1)))) as pool:
+                result = {'units': list(pool.map(lambda pair: probe_unit(job, pair[1], pair[0]), enumerate(job['units'])))}
         elif action == 'run':
             result = {'units': [run_unit(job, spec, i) for i, spec in enumerate(job['units'])]}
         elif action == 'mutate':

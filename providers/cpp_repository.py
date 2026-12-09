@@ -7,7 +7,9 @@ memory and undefined-behaviour checking, one process per test.
 """
 import hashlib
 import json
+import os
 import re
+import shutil
 import tempfile
 from pathlib import Path, PurePosixPath
 from time import monotonic
@@ -30,6 +32,42 @@ VENDOR = {'drivers', 'cmsis', 'third_party', 'thirdparty', 'third-party', 'exter
 SKIP = {'.git', 'build', 'builds', 'out', 'bin', 'obj', 'debug', 'release', 'node_modules', 'docs', 'doc', '.vscode', '.idea',
         'test', 'tests', 'testing', 'unit_tests', 'unittests', 'examples', 'example', 'samples', 'tracefold_tests'}
 NOT_TESTED = re.compile(r'^(system_\w+|syscalls|sysmem|startup_\w+|\w+_hal_msp|\w+_hal_timebase_tim|retarget\w*|newlib\w*)\.(c|cpp)$', re.I)
+ARCHIVES = Path(tempfile.gettempdir()) / 'tracefold-cpp-sources'
+ARCHIVE_LIMIT = 1_500_000_000
+
+
+def source_archive(snapshot):
+    """One tar of the project per content version, kept for the next runs (the newest few are kept). Version control
+    folders and files over 20 MB are left out. None when the project is too large to unpack into memory."""
+    key = hashlib.sha256(f'{snapshot.path.resolve()}|{snapshot.content_hash}'.encode()).hexdigest()[:24]
+    target = ARCHIVES / key / 'source.tar'
+    if target.exists():
+        return target if target.stat().st_size <= ARCHIVE_LIMIT else None
+    import tarfile
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_suffix('.partial')
+    root = snapshot.path.resolve()
+
+    def keep(info):
+        name = info.name.rsplit('/', 1)[-1]
+        if name in ('.git', '.hg', '.svn') or (info.isfile() and info.size > 20_000_000) or not (info.isfile() or info.isdir()):
+            return None
+        info.uid = info.gid = 0
+        info.uname = info.gname = ''
+        info.mode = 0o755 if info.isdir() else 0o644
+        return info
+
+    with tarfile.open(partial, 'w') as tar:
+        for child in sorted(root.iterdir()):
+            tar.add(child, arcname=child.name, filter=keep)
+    partial.replace(target)
+    for old in sorted(ARCHIVES.iterdir(), key=lambda d: d.stat().st_mtime)[:-4]:
+        shutil.rmtree(old, ignore_errors=True)
+    return target if target.stat().st_size <= ARCHIVE_LIMIT else None
+
+
+# Files are built in parallel inside the container: half the computer's cores, between 2 and 6.
+WORKERS = max(2, min(6, (os.cpu_count() or 4) // 2))
 DEFINE = re.compile(r'[A-Za-z_]\w*(=[^\s"\'`$;|&<>]{0,150})?')
 FAMILIES = ('generic', 'cortex-m', 'avr', 'arduino', 'esp32')
 
@@ -303,7 +341,7 @@ class CHostProvider:
         return {'action': action, 'root': root, 'family': config['family'], 'c_std': config['c_std'], 'cxx_std': config['cxx_std'],
                 'include_dirs': config['include_dirs'], 'vendor_include_dirs': config['vendor_include_dirs'], 'defines': config['defines'] + manifest.get('extra_defines', []),
                 'shim_files': manifest.get('shim_files', {}), 'test_timeout': config['test_timeout'],
-                'memory_check': config['memory_check'], **extra}
+                'memory_check': config['memory_check'], 'workers': WORKERS, **extra}
 
     def _run(self, snapshot, job, seconds, limit=8_000_000):
         """Run the harness once in a fresh, network-less container; returns its JSON result."""
@@ -313,10 +351,20 @@ class CHostProvider:
             control = Path(temporary)
             (control / 'job.json').write_text(json.dumps(job), encoding='utf-8')
             (control / 'cpp_harness.py').write_bytes(HARNESS.read_bytes())
-            args = run_args(name, memory='3g', pids=512, tmp='rw,exec,nosuid,size=2g') + [
-                '--user', '65534:65534', '--mount', f'type=bind,source={snapshot.path.resolve()},target=/source,readonly',
-                '--mount', f'type=bind,source={control.resolve()},target=/control,readonly', IMAGE,
-                'python3', '/control/cpp_harness.py', marker, '/control/job.json']
+            archive = source_archive(snapshot)
+            harness = ['python3', '/control/cpp_harness.py', marker, '/control/job.json']
+            if archive:
+                # The project travels as one archive unpacked into memory: header lookups on a folder shared from the host
+                # are about 200 times slower, and a build with many include folders spends minutes on them.
+                size = archive.stat().st_size // 2**20 * 2 + 256
+                source = ['--tmpfs', f'/source:rw,exec,nosuid,size={size}m,mode=1777',
+                          '--mount', f'type=bind,source={archive.parent.resolve()},target=/archive,readonly']
+                harness = ['sh', '-c', f'tar -xf /archive/{archive.name} -C /source && exec "$0" "$@"', *harness]
+            else:
+                source = ['--mount', f'type=bind,source={snapshot.path.resolve()},target=/source,readonly']
+            args = run_args(name, memory=f'{2 + WORKERS}g', pids=512 * WORKERS, tmp='rw,exec,nosuid,size=4g', cpus=WORKERS) + [
+                '--user', '65534:65534', *source,
+                '--mount', f'type=bind,source={control.resolve()},target=/control,readonly', IMAGE, *harness]
             try:
                 code, output = command(args, seconds=seconds, limit=limit)
             finally:
