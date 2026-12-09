@@ -1,0 +1,684 @@
+"""C/C++ firmware provider: host builds of embedded modules in the tracefold-cpp container.
+
+Each module is compiled on its own with the project's headers. Everything it calls outside itself
+(HAL, drivers, other modules, RTOS, SDK) is replaced by automatic fakes, and peripheral registers are
+backed by ordinary memory, so firmware logic runs and is checked without a board. Tests run with
+memory and undefined-behaviour checking, one process per test.
+"""
+import hashlib
+import json
+import re
+import tempfile
+from pathlib import Path, PurePosixPath
+from time import monotonic
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from execution_core.contracts import ProviderError, identity, report
+from .docker_worker import command, remove, run_args
+
+IMAGE = 'tracefold-cpp:1'
+RUNNER_DIR = Path(__file__).resolve().parent.parent / 'runner' / 'cpp'
+HARNESS = Path(__file__).with_name('cpp_harness.py')
+SOURCE_EXT = ('.c', '.cpp', '.cc', '.cxx', '.ino')
+HEADER_EXT = ('.h', '.hpp', '.hh', '.hxx')
+# Folders that hold third-party or generated code: their headers are used, their sources are not tested.
+VENDOR = {'drivers', 'cmsis', 'third_party', 'thirdparty', 'third-party', 'external', 'externals', 'vendor', 'vendors', 'middlewares',
+          'middleware', '.pio', 'managed_components', 'libraries', 'sdk', 'hal_driver', 'stm32cubemx', 'freertos', 'lwip', 'fatfs',
+          'usb_device', 'usb_host', 'tinyusb', 'mbedtls', 'googletest', 'unity', 'cmock', 'fff'}
+SKIP = {'.git', 'build', 'builds', 'out', 'bin', 'obj', 'debug', 'release', 'node_modules', 'docs', 'doc', '.vscode', '.idea',
+        'test', 'tests', 'testing', 'unit_tests', 'unittests', 'examples', 'example', 'samples', 'tracefold_tests'}
+NOT_TESTED = re.compile(r'^(system_\w+|syscalls|sysmem|startup_\w+|\w+_hal_msp|\w+_hal_timebase_tim|retarget\w*|newlib\w*)\.(c|cpp)$', re.I)
+DEFINE = re.compile(r'[A-Za-z_]\w*(=[^\s"\'`$;|&<>]{0,150})?')
+FAMILIES = ('generic', 'cortex-m', 'avr', 'arduino', 'esp32')
+
+
+class Config(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    component_root: str = '.'
+    family: str = 'generic'
+    c_std: str = 'gnu11'
+    cxx_std: str = 'gnu++17'
+    include_dirs: list[str] = Field(default_factory=list, max_length=300)
+    vendor_include_dirs: list[str] = Field(default_factory=list, max_length=300)
+    defines: list[str] = Field(default_factory=list, max_length=200)
+    test_timeout: int = Field(default=10, ge=2, le=60)
+    memory_check: bool = True
+
+
+def compiler_errors(log, limit=6000):
+    """The error lines of a compiler/linker log with their source excerpt, without notes about macro expansion."""
+    lines = log.splitlines()
+    picked = []
+    for index, line in enumerate(lines):
+        if re.search(r'\b(error|undefined reference|multiple definition)\b', line) and 'note:' not in line:
+            picked.append(line.strip())
+            for extra in lines[index + 1:index + 3]:
+                if re.match(r'\s+\d*\s*\|', extra):
+                    picked.append(extra.rstrip())
+    text = '\n'.join(dict.fromkeys(picked)) or log[-limit:]
+    return text[:limit]
+
+
+def relative(value, allow_dot=True):
+    if value == '.' and allow_dot:
+        return value
+    if not value or PurePosixPath(value).is_absolute() or any(p in ('', '.', '..') or '\\' in p or ':' in p for p in value.split('/')):
+        raise ProviderError('Use a repository-relative path without parent traversal.')
+    return value
+
+
+def _parts(path):
+    return {part.lower() for part in PurePosixPath(path).parts[:-1]}
+
+
+def walk(root, limit=20000):
+    """Files under root, skipping build output, tools and documentation folders."""
+    found = []
+    stack = [root]
+    while stack and len(found) < limit:
+        folder = stack.pop()
+        try:
+            entries = sorted(folder.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_dir():
+                name = entry.name.lower()
+                if name == '.pio' and (entry / 'libdeps').is_dir():
+                    # PlatformIO keeps the project's libraries here after the first build on the developer's computer.
+                    stack.append(entry / 'libdeps')
+                    continue
+                if name in SKIP - {'test', 'tests', 'testing', 'unit_tests', 'unittests'} or name.startswith(('cmake-build', '.')):
+                    continue
+                stack.append(entry)
+            elif entry.is_file():
+                found.append(entry.relative_to(root).as_posix())
+    return found
+
+
+def is_vendor(path):
+    return bool(_parts(path) & VENDOR) or any(p.lower().startswith(('stm32', 'cmsis')) and 'driver' in path.lower() for p in PurePosixPath(path).parts)
+
+
+def is_test_path(path):
+    name = PurePosixPath(path).name.lower()
+    return bool(_parts(path) & {'test', 'tests', 'testing', 'unit_tests', 'unittests'}) or name.startswith('test_') or re.search(r'_tests?\.(c|cc|cpp)$', name)
+
+
+def read(path, limit=400000):
+    try:
+        if path.stat().st_size > limit:
+            return ''
+        return path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return ''
+
+
+def module_symbols(source, cxx=False):
+    """Functions a module defines for others (non-static), and for C++ the classes it implements."""
+    text = re.sub(r'/\*.*?\*/|//[^\n]*', '', source, flags=re.S)
+    names = []
+    for match in re.finditer(r'^[ \t]*(?!static\b)(?:[A-Za-z_][\w\s\*&:<>,]*?[\s\*&])([A-Za-z_][\w:~]*)\s*\(([^;{}]*)\)\s*(?:const\s*)?(?:noexcept\s*)?\{', text, re.M):
+        name = match.group(1)
+        if name in ('if', 'while', 'for', 'switch', 'return', 'sizeof', 'main') or name.startswith('__'):
+            continue
+        names.append(name)
+    return list(dict.fromkeys(names))
+
+
+def detect_family(texts, files):
+    joined = '\n'.join(texts)
+    if any(f.endswith('.ino') for f in files) or '#include <Arduino.h>' in joined or '#include "Arduino.h"' in joined:
+        return 'arduino'
+    if re.search(r'#\s*include\s*<avr/', joined):
+        return 'avr'
+    if re.search(r'#\s*include\s*[<"](esp_\w+|freertos/FreeRTOS)\.h[>"]', joined) or any(f.endswith('sdkconfig') for f in files):
+        return 'esp32'
+    if re.search(r'#\s*include\s*[<"](stm32\w+|core_cm\w+|cmsis_\w+|nrf\w*|sam\w+|LPC\w+|fsl_\w+|MK\w+)\.h[>"]', joined, re.I):
+        return 'cortex-m'
+    return 'generic'
+
+
+def detect_defines(root, files, family):
+    """Preprocessor symbols the project's own build passes to the compiler (Makefile, CMake, PlatformIO, STM32CubeMX)."""
+    defines = []
+    for name in files:
+        lower = name.lower()
+        if is_vendor(name):
+            continue  # a library's own build settings are not the project's
+        if PurePosixPath(lower).name == 'makefile' or lower.endswith('.mk'):
+            text = read(root / name, 200000)
+            for block in re.findall(r'^\s*C_DEFS\s*[:+]?=\s*((?:.*\\\n)*.*)$', text, re.M):
+                defines += re.findall(r'-D\s*([A-Za-z_]\w*(?:=[^\s\\]+)?)', block)
+        elif PurePosixPath(lower).name == 'cmakelists.txt':
+            text = read(root / name, 200000)
+            for block in re.findall(r'(?:add_compile_definitions|add_definitions|target_compile_definitions)\s*\(([^)]*)\)', text, re.I):
+                for token in block.split():
+                    token = token.strip('"').removeprefix('-D')
+                    # Upper-case symbols only: target names and keywords in the same call are lower or mixed case.
+                    if re.fullmatch(r'[A-Z_][A-Z0-9_]*(=[^\s$]+)?', token) and token not in ('PRIVATE', 'PUBLIC', 'INTERFACE'):
+                        defines.append(token)
+        elif PurePosixPath(lower).name == 'platformio.ini':
+            text = read(root / name, 100000)
+            defines += re.findall(r'-D\s*([A-Za-z_]\w*(?:=[^\s]+)?)', text)
+        elif lower.endswith('.ioc'):
+            text = read(root / name, 400000)
+            mcu = re.search(r'^Mcu\.(?:CPN|UserName|Name)=(STM32\w+)', text, re.M)
+            if mcu:
+                defines.append('USE_HAL_DRIVER')
+                device = device_define(root, files, mcu.group(1))
+                if device:
+                    defines.append(device)
+    if family == 'cortex-m' and not any(re.fullmatch(r'STM32\w+xx', d) for d in defines):
+        device = device_define(root, files, None)
+        if device:
+            defines.append(device)
+    if family == 'avr' and not any(d.startswith('__AVR_') for d in defines):
+        defines.append('__AVR_ATmega328P__')
+    if family in ('avr', 'arduino') and not any(d.startswith('F_CPU') for d in defines):
+        defines.append('F_CPU=16000000UL')
+    if family == 'arduino' and not any(d.split('=')[0] == 'ARDUINO' for d in defines):
+        # The Arduino IDE always passes its version; libraries choose Arduino.h over the pre-1.0 WProgram.h with it.
+        defines.append('ARDUINO=10819')
+    return list(dict.fromkeys(d for d in defines if DEFINE.fullmatch(d)))[:150]
+
+
+def device_define(root, files, mcu):
+    """STM32 device header symbol (for example STM32F407xx) from the device headers in the project."""
+    headers = sorted({PurePosixPath(f).name[:-2] for f in files if re.fullmatch(r'stm32[a-z]\d\w+xx\.h', PurePosixPath(f).name.lower())
+                      and not re.fullmatch(r'stm32[a-z]\dxx\.h', PurePosixPath(f).name.lower())})
+    if mcu:
+        best = [h for h in headers if mcu.lower().startswith(h.lower().removesuffix('xx'))]
+        if best:
+            return best[0].upper().removesuffix('XX') + 'xx'
+    if len(headers) == 1:
+        return headers[0].upper().removesuffix('XX') + 'xx'
+    return None
+
+
+def include_dirs(files, texts=()):
+    dirs = {str(PurePosixPath(f).parent) for f in files if f.lower().endswith(HEADER_EXT)}
+    headers = [f for f in files if f.lower().endswith(HEADER_EXT)]
+    for written in sorted({w for t in texts for w in re.findall(r'#\s*include\s*"([^"]+/[^"]+)"', t)})[:400]:
+        written = written.lstrip('./')
+        for f in headers:
+            if f == written or f.endswith('/' + written):
+                dirs.add(f[:len(f) - len(written)].rstrip('/') or '.')
+    dirs = sorted(dirs)
+    project = [d for d in dirs if not is_vendor(d + '/x') and not is_test_path(d + '/x.h')]
+    vendor = [d for d in dirs if is_vendor(d + '/x') and not is_test_path(d + '/x.h')]
+    return project[:300], vendor[:300]
+
+
+class CHostProvider:
+    id = 'c-host'
+    version = '1'
+    capabilities = ('repository-snapshot', 'prepare-environment', 'collect-existing', 'run-existing', 'native-evidence', 'generate-suites',
+                    'run-approved-suites', 'review-suites', 'triage-failures', 'measure-strength', 'strengthen-suites')
+
+    # ------------------------------------------------------------ discovery
+
+    def discover(self, snapshot, component):
+        root = snapshot.path / relative(component)
+        if not root.is_dir():
+            raise ProviderError('Component root was not found in this snapshot.')
+        files = walk(root)
+        sources = [f for f in files if f.lower().endswith(SOURCE_EXT)]
+        texts = [read(root / f, 200000)[:20000] for f in (sources + [f for f in files if f.lower().endswith(HEADER_EXT)])[:600]]
+        family = detect_family(texts, files)
+        project_dirs, vendor_dirs = include_dirs(files, texts)
+        testable = [f for f in sources if not is_vendor(f) and not is_test_path(f) and not NOT_TESTED.match(PurePosixPath(f).name)
+                    and (module_symbols(read(root / f, 300000)) or re.search(r'\bISR\s*\(|_IRQHandler\s*\(', read(root / f, 300000)))]
+        build = [kind for kind, test in (('CMake', lambda f: PurePosixPath(f).name == 'CMakeLists.txt'), ('Make', lambda f: PurePosixPath(f).name.lower() == 'makefile'),
+                                          ('PlatformIO', lambda f: f.endswith('platformio.ini')), ('ESP-IDF', lambda f: f.endswith('sdkconfig') or f.endswith('idf_component.yml')),
+                                          ('STM32CubeMX', lambda f: f.endswith('.ioc')), ('Arduino', lambda f: f.endswith('.ino')),
+                                          ('Keil', lambda f: f.endswith(('.uvprojx', '.uvproj'))), ('IAR', lambda f: f.endswith('.ewp')))
+                 if any(test(f) for f in files if not is_vendor(f))]
+        config = {'component_root': component, 'family': family, 'c_std': 'gnu11', 'cxx_std': 'gnu++17',
+                  'include_dirs': project_dirs, 'vendor_include_dirs': vendor_dirs, 'defines': detect_defines(root, files, family),
+                  'test_timeout': 10, 'memory_check': True}
+        existing = [f for f in files if is_test_path(f) and f.lower().endswith(SOURCE_EXT)]
+        return {'component_root': component, 'language': 'c' if not any(f.lower().endswith(('.cpp', '.cc', '.cxx')) for f in testable) else 'c/c++',
+                'family': family, 'build_systems': build, 'recommended_config': config, 'execution_mode': 'docker',
+                'source_files': len(sources), 'testable_modules': len(testable), 'vendor_files': sum(is_vendor(f) for f in sources),
+                'test_files': len(existing), 'project_name': root.resolve().name,
+                'limits': ['Firmware logic is built and run on this computer (x86) in a sandbox, not on the microcontroller',
+                           'Hardware calls are replaced by automatic fakes and registers by ordinary memory; timing, interrupts '
+                           'firing on their own and real peripheral behaviour are not simulated',
+                           'Integer sizes follow the host (int is 32-bit, pointers are 64-bit)']}
+
+    @staticmethod
+    def looks_like(snapshot, component='.'):
+        """True when a project is C/C++ firmware rather than Python (used to choose a provider automatically)."""
+        root = snapshot.path / component
+        files = walk(root, 6000)
+        c_files = sum(f.lower().endswith(SOURCE_EXT + HEADER_EXT) and not is_vendor(f) for f in files)
+        py_files = sum(f.endswith('.py') for f in files)
+        return c_files > 0 and c_files >= py_files
+
+    def validate(self, snapshot, config):
+        config = {key: value for key, value in config.items() if key not in ('resolved_inputs',)}
+        try:
+            parsed = Config.model_validate(config)
+        except ValueError as failure:
+            raise ProviderError('Invalid C/C++ configuration: ' + str(failure)) from failure
+        config = parsed.model_dump()
+        if config['family'] not in FAMILIES:
+            raise ProviderError('Unknown hardware family. Use one of: ' + ', '.join(FAMILIES))
+        if not re.fullmatch(r'(gnu|c)(89|90|99|11|17|18|2x|23)', config['c_std']) or not re.fullmatch(r'(gnu|c)\+\+(98|03|11|14|17|20|2a|23)', config['cxx_std']):
+            raise ProviderError('Unsupported C or C++ language standard.')
+        root = snapshot.path / relative(config['component_root'])
+        if not root.is_dir():
+            raise ProviderError('Component root does not exist.')
+        for name in config['include_dirs'] + config['vendor_include_dirs']:
+            relative(name)
+        if any(not DEFINE.fullmatch(d) for d in config['defines']):
+            raise ProviderError('Each define must look like NAME or NAME=value without spaces or shell characters.')
+        return config
+
+    # ------------------------------------------------------------ container
+
+    def _image(self):
+        code, output = command(['docker', 'info'], seconds=6)
+        if code != 0:
+            raise ProviderError('Docker Desktop is not running on your machine. Please open Docker Desktop from the Windows Start menu to enable firmware testing.')
+        code, output = command(['docker', 'image', 'inspect', '--format', '{{.Id}}', IMAGE], seconds=12)
+        if code != 0:
+            report('prepare', 'Building the C/C++ test toolchain (first time only, about 2 minutes)…')
+            code, out = command(['docker', 'build', '-t', IMAGE, str(RUNNER_DIR)], seconds=900, limit=4_000_000)
+            if code != 0:
+                raise ProviderError('Could not build the C/C++ toolchain image: ' + out[-1500:])
+            code, output = command(['docker', 'image', 'inspect', '--format', '{{.Id}}', IMAGE], seconds=12)
+        return output.strip()
+
+    def environment_usable(self, snapshot, config, environment):
+        code, output = command(['docker', 'image', 'inspect', '--format', '{{.Id}}', IMAGE], seconds=12)
+        return code == 0 and output.strip() == environment.get('id')
+
+    def _job(self, config, environment, action, **extra):
+        manifest = (environment or {}).get('manifest', {})
+        root = '/source' + ('' if config['component_root'] == '.' else '/' + config['component_root'])
+        return {'action': action, 'root': root, 'family': config['family'], 'c_std': config['c_std'], 'cxx_std': config['cxx_std'],
+                'include_dirs': config['include_dirs'], 'vendor_include_dirs': config['vendor_include_dirs'], 'defines': config['defines'] + manifest.get('extra_defines', []),
+                'shim_files': manifest.get('shim_files', {}), 'test_timeout': config['test_timeout'],
+                'memory_check': config['memory_check'], **extra}
+
+    def _run(self, snapshot, job, seconds, limit=8_000_000):
+        """Run the harness once in a fresh, network-less container; returns its JSON result."""
+        name = 'tracefold-cpp-' + uuid4().hex
+        marker = 'TRACEFOLD-CPP-' + uuid4().hex + ':'
+        with tempfile.TemporaryDirectory(prefix='tracefold-cpp-') as temporary:
+            control = Path(temporary)
+            (control / 'job.json').write_text(json.dumps(job), encoding='utf-8')
+            (control / 'cpp_harness.py').write_bytes(HARNESS.read_bytes())
+            args = run_args(name, memory='3g', pids=512, tmp='rw,exec,nosuid,size=2g') + [
+                '--user', '65534:65534', '--mount', f'type=bind,source={snapshot.path.resolve()},target=/source,readonly',
+                '--mount', f'type=bind,source={control.resolve()},target=/control,readonly', IMAGE,
+                'python3', '/control/cpp_harness.py', marker, '/control/job.json']
+            try:
+                code, output = command(args, seconds=seconds, limit=limit)
+            finally:
+                remove('container', name)
+        log, separator, payload = output.rpartition(marker)
+        if not separator:
+            raise ProviderError('The C/C++ test run returned no result.\n' + output[-6000:])
+        result = json.loads(payload.strip())
+        if result.get('error'):
+            raise ProviderError(result['error'][:4000])
+        return result
+
+    # ------------------------------------------------------------ preparation
+
+    def prepare(self, snapshot, config, policy):
+        """Check that each module builds on the host and record its automatic fakes. Missing SDK headers get stand-ins."""
+        from .cpp_generation import catalog
+        started = monotonic()
+        image = self._image()
+        modules = [m['id'] for m in catalog(snapshot, config).values()][:80]
+        from .cpp_standins import NEWLIB_ANSI, STM32_HAL, chip_guard_choice, standin
+        shim_files, status, log, extra_defines = {}, {}, [], []
+        environment = {'manifest': {'shim_files': shim_files, 'extra_defines': extra_defines}}
+        root = snapshot.path / config['component_root']
+        if any('_BEGIN_STD_C' in read(root / f) for f in walk(root)[:3000] if f.lower().endswith(HEADER_EXT)):
+            shim_files['_ansi.h'] = NEWLIB_ANSI
+        pending = list(modules)
+        for round_number in range(6):
+            if not pending or monotonic() - started > policy.prepare_seconds:
+                break
+            report('prepare', f'Checking that {len(pending)} firmware file(s) build on this computer…' if round_number == 0
+                   else f'Adding stand-ins for {len(pending)} file(s) that need headers missing from the project…')
+            result = self._run(snapshot, self._job(config, environment, 'probe', units=[{'module': m} for m in pending]),
+                               seconds=max(60, policy.prepare_seconds - int(monotonic() - started)))
+            added, retry = False, []
+            for unit in result['units']:
+                status[unit['module']] = unit
+                for header in unit.get('missing_headers', []):
+                    if header not in shim_files and len(shim_files) < 400 and not header.startswith('/'):
+                        built_in = standin(header, config['family']) or self._from_template(snapshot, config, header)
+                        if built_in and 'tf_stm32_hal.h' in built_in:
+                            shim_files.setdefault('tf_stm32_hal.h', STM32_HAL)
+                        shim_files[header] = built_in or f'/* Tracefold stand-in: {header} is not part of the project (SDK or generated file). */\n#pragma once\n'
+                        added = True
+                if not unit['ok'] and not unit.get('missing_headers'):
+                    choice = self._chip_guard(snapshot, config, unit.get('log', ''), extra_defines, chip_guard_choice)
+                    if choice:
+                        extra_defines.append(choice)
+                        log.append(f'{choice} was defined because a header stops until one of its build options (chip family or interface) is chosen.')
+                        added = True
+                        retry.append(unit['module'])
+            pending = [u['module'] for u in result['units'] if not u['ok'] and u.get('missing_headers')] + retry
+            if not added:
+                break
+        broken = [m for m in modules if m in status and not status[m]['ok']]
+        if broken and monotonic() - started < policy.prepare_seconds - 60:
+            report('prepare', f'Writing declarations the SDK would provide for {len(broken)} file(s)…')
+            from .cpp_generation import stub_headers
+            extra = stub_headers(snapshot, config, {m: status[m] for m in broken}, shim_files, policy)
+            if extra:
+                shim_files.update(extra)
+                result = self._run(snapshot, self._job(config, environment, 'probe', units=[{'module': m} for m in broken]),
+                                   seconds=max(60, policy.prepare_seconds - int(monotonic() - started)))
+                for unit in result['units']:
+                    status[unit['module']] = unit
+        ready = [m for m in modules if status.get(m, {}).get('ok')]
+        if modules and not ready:
+            first = next(iter(status.values()), {})
+            raise ProviderError('None of the firmware files could be built on this computer. First problem:\n' + (first.get('log') or '')[-3000:])
+        manifest = {'suite_execution_version': 1, 'image': IMAGE, 'harness_sha256': hashlib.sha256(HARNESS.read_bytes()).hexdigest(),
+                    'shim_files': shim_files, 'extra_defines': extra_defines, 'family': config['family'],
+                    'modules': {m: {'ok': bool(status.get(m, {}).get('ok')), 'fakes': status.get(m, {}).get('fakes', {}),
+                                    'fakes_header': status.get(m, {}).get('fakes_header', '')[:20000],
+                                    'problem': '' if status.get(m, {}).get('ok') else (status.get(m, {}).get('log') or 'not checked')[-2500:]}
+                                for m in modules},
+                    'packages': ['Unity', 'GoogleTest', 'FFF', 'AddressSanitizer', 'UndefinedBehaviorSanitizer', 'gcov', 'cppcheck']}
+        return {'status': 'ready', 'id': image, 'target': 'docker-cpp', 'base_image': IMAGE, 'source_hash': snapshot.content_hash,
+                'profile_inputs_hash': identity(config), 'manifest': manifest,
+                'log': f'{len(ready)} of {len(modules)} firmware files build on the host. ' + ' '.join(log) + (' ' if log else '') +
+                       (f'{len(shim_files)} missing SDK header(s) replaced by stand-ins.' if shim_files else ''),
+                'dependency_mode': 'pinned toolchain image; no network access during builds or tests'}
+
+    @staticmethod
+    def _from_template(snapshot, config, header):
+        """Libraries often ship `x_template.h` (or _example, _sample, _default) for the user to copy as `x.h`. When x.h is
+        missing, use the template, as a developer setting the project up would."""
+        name = PurePosixPath(header).name
+        stem, dot, ext = name.rpartition('.')
+        if not dot:
+            return None
+        candidates = {f'{stem}_{word}.{ext}' for word in ('template', 'example', 'sample', 'default', 'tmpl')} | \
+                     {f'{word}_{stem}.{ext}' for word in ('template', 'example', 'sample', 'default')} | \
+                     {f'{name}.{word}' for word in ('template', 'example', 'sample', 'in')}
+        root = snapshot.path / config['component_root']
+        for rel in walk(root):
+            if PurePosixPath(rel).name.lower() in {c.lower() for c in candidates} and not is_test_path(rel):
+                body = read(root / rel)
+                if body:
+                    return f'/* Tracefold stand-in: {header} is created from the project template {rel}. */\n' + body
+        return None
+
+    @staticmethod
+    def _chip_guard(snapshot, config, build_log, chosen, choose):
+        """The symbol to define when a project header stops with #error until a chip family is selected."""
+        match = re.search(r'(/source/[^:\s]+):(\d+):\d+: error: #error', build_log)
+        if not match:
+            return None
+        prefix = '/source' + ('' if config['component_root'] == '.' else '/' + config['component_root']) + '/'
+        if not match.group(1).startswith(prefix):
+            return None
+        try:
+            lines = read(snapshot.path / config['component_root'] / match.group(1)[len(prefix):], 2_000_000).splitlines()
+        except (OSError, ProviderError):
+            return None
+        choice = choose(lines, int(match.group(2)), config['defines'] + chosen)
+        return choice if choice and choice not in config['defines'] + chosen else None
+
+    def _check_environment(self, snapshot, config, environment):
+        if environment.get('target') != 'docker-cpp' or environment.get('profile_inputs_hash') != identity(config):
+            raise ProviderError('Prepare a compatible environment for this project configuration.')
+
+    # ------------------------------------------------------------ runs
+
+    @staticmethod
+    def module_of(content):
+        match = re.search(r'tracefold-module:\s*(\S+)', content[:400])
+        return match.group(1).rstrip('*/').strip() if match else None
+
+    def _units(self, files, select=None, mutation=None):
+        units = {}
+        for f in files:
+            module = self.module_of(f['content'])
+            if not module:
+                raise ProviderError(f'{f["path"]} does not name the module it tests.')
+            units.setdefault(module, {'module': module, 'tests': []})['tests'].append({'path': f['path'], 'content': f['content']})
+        if select:
+            names = {s.rpartition('::')[2] for s in select if '::' in s}
+            whole = {s for s in select if '::' not in s}
+            for unit in units.values():
+                if not any(t['path'] in whole for t in unit['tests']):
+                    unit['select'] = sorted(names)
+        return list(units.values())
+
+    def _results(self, result, origin):
+        tests, collected, errors, coverage, findings = [], [], [], {}, []
+        for unit in result.get('units', []):
+            if not unit['build'].get('ok'):
+                errors.append({'detail': f'{unit["module"]} did not build on the host:\n' + compiler_errors(unit['build'].get('log', '')), 'module': unit['module']})
+                continue
+            for f in unit.get('files', []):
+                if not f['ok']:
+                    stage = {'test': 'did not compile', 'link': 'did not link'}.get(f.get('stage'), 'failed to build')
+                    detail = compiler_errors(f['log'])
+                    if f.get('missing'):
+                        detail = 'The test uses functions or variables that do not exist: ' + ', '.join(f['missing'][:12]) + '\n' + detail
+                    errors.append({'detail': f'{f["path"]} {stage}:\n' + detail, 'path': f['path']})
+            for t in unit['tests']:
+                detail = t.get('detail', '')
+                if t.get('findings'):
+                    detail = (detail + '\n' if detail else '') + 'Undefined behaviour noticed: ' + '; '.join(t['findings'][:3])
+                    findings += [{'test': t['id'], 'message': m} for m in t['findings']]
+                tests.append({'id': t['id'], 'status': t['status'], 'origin': origin, 'detail': detail[-6000:], 'duration': t.get('seconds'),
+                              'memory_error': bool(t.get('memory_error')), 'memory_check': t.get('memory_check', 'on' if unit.get('memory_check') else 'off')})
+                collected.append(t['id'])
+            if unit.get('coverage'):
+                coverage[unit['module']] = unit['coverage']
+        return tests, collected, errors, coverage, findings
+
+    @staticmethod
+    def _coverage(per_module):
+        if not per_module:
+            return None
+        executed = sum(len(c['lines_executed']) for c in per_module.values())
+        total = executed + sum(len(c['lines_missing']) for c in per_module.values())
+        return {'files': {m: {'lines_executed': c['lines_executed'], 'lines_missing': c['lines_missing'], 'percent': c['percent']} for m, c in per_module.items()},
+                'percent_covered_display': str(round(100 * executed / total)) if total else None, 'covered_lines': executed, 'num_statements': total}
+
+    def _existing(self, snapshot, config, environment, policy):
+        """The project's own host tests: Unity-style test_<module>.c files, and CTest when the project defines it."""
+        from .cpp_generation import catalog
+        root = snapshot.path / config['component_root']
+        files = walk(root)
+        modules = {PurePosixPath(m).stem: m for m in catalog(snapshot, config)}
+        units = {}
+        for f in files:
+            name = PurePosixPath(f).name
+            match = re.fullmatch(r'test_?(\w+)\.(c|cpp|cc)', name, re.I) or re.fullmatch(r'(\w+?)_?tests?\.(c|cpp|cc)', name, re.I)
+            if not match or not is_test_path(f):
+                continue
+            module = modules.get(match.group(1)) or modules.get(match.group(1).lower())
+            content = read(root / f)
+            if module and content and ('TEST_ASSERT' in content or 'TEST(' in content or 'TEST_F(' in content):
+                units.setdefault(module, {'module': module, 'tests': []})['tests'].append({'path': f, 'content': content})
+        result = {'tests': [], 'collected': [], 'errors': [], 'coverage': {}}
+        if units:
+            output = self._run(snapshot, self._job(config, environment, 'run', units=list(units.values())), seconds=max(300, policy.run_seconds))
+            tests, collected, errors, coverage, _ = self._results(output, 'existing')
+            result.update(tests=tests, collected=collected, errors=errors, coverage=coverage)
+        has_ctest = (root / 'CMakeLists.txt').is_file() and re.search(r'\b(enable_testing|add_test|gtest_discover_tests)\s*\(', read(root / 'CMakeLists.txt'))
+        if has_ctest and not units:
+            output = self._run(snapshot, self._job(config, environment, 'existing'), seconds=max(600, policy.run_seconds))
+            result['tests'] += output.get('tests', [])
+            result['collected'] += output.get('collected', [])
+            result['errors'] += output.get('collection_errors', []) if not output.get('tests') else []
+        return result
+
+    def execute(self, snapshot, config, environment, policy):
+        self._check_environment(snapshot, config, environment)
+        existing = self._existing(snapshot, config, environment, policy)
+        result = {'collected': existing['collected'], 'tests': existing['tests'], 'collection_errors': existing['errors'],
+                  'exit_code': 2 if existing['errors'] else (1 if any(t['status'] == 'failed' for t in existing['tests']) else 0),
+                  'inventory_matches': True, 'coverage': self._coverage(existing['coverage']),
+                  'execution_mode': 'host build of each firmware module in a network-less container'}
+        raw = json.dumps(result).encode()
+        return {**result, 'log': 'Project tests built and run on the host.',
+                'artifacts': [{'media_type': 'application/json', 'name': 'native-test-evidence.json', 'sha256': hashlib.sha256(raw).hexdigest(), 'content': raw.decode()}]}
+
+    def execute_suite(self, snapshot, config, environment, suite, policy):
+        self._check_environment(snapshot, config, environment)
+        self.validate_suite_target(config, suite)
+        verified = self.validate_suite(snapshot, config, {'files': suite['files'], 'metadata': suite['metadata']}, suite['id'])
+        if verified['files'] != suite['files']:
+            raise ProviderError('Approved file identity changed; execution was blocked.')
+        existing = self._existing(snapshot, config, environment, policy)
+        report('run', 'Building and running the approved tests…')
+        output = self._run(snapshot, self._job(config, environment, 'run', units=self._units(suite['files'])), seconds=max(600, policy.run_seconds))
+        tests, collected, errors, coverage, findings = self._results(output, 'generated')
+        try:
+            analysis = self._run(snapshot, self._job(config, environment, 'analyze', units=[{'module': u['module']} for u in self._units(suite['files'])]), seconds=180)
+            static = analysis.get('findings', [])
+        except ProviderError:
+            static = []
+        all_tests = existing['tests'] + tests
+        statuses = ['passed', 'failed', 'error', 'skipped', 'xfailed', 'xpassed', 'not_run']
+        groups = {label: {'total': sum(t.get('origin') == label for t in all_tests), **{s: sum(t.get('origin') == label and t['status'] == s for t in all_tests) for s in statuses}}
+                  for label in ['existing', 'generated']}
+        errors_all = existing['errors'] + errors
+        if not collected:
+            errors_all.append({'detail': 'No approved test could be built and run.'})
+        exit_code = 2 if errors_all else 1 if any(t['status'] == 'failed' for t in all_tests) else 0
+        result = {'exit_code': exit_code, 'collected': existing['collected'] + collected, 'tests': all_tests, 'collection_errors': errors_all,
+                  'groups': groups, 'baseline_empty': not existing['collected'], 'inventory_matches': True,
+                  'coverage': self._coverage(coverage), 'findings': {'undefined_behaviour': findings[:100], 'static_analysis': static[:100]},
+                  'execution_mode': 'host build per module with automatic hardware fakes, memory checking and one process per test'}
+        raw = json.dumps(result).encode()
+        return {**result, 'log': 'Approved tests built and run on the host in a network-less container.',
+                'artifacts': [{'media_type': 'application/json', 'name': 'suite-native-evidence.json', 'sha256': hashlib.sha256(raw).hexdigest(), 'content': raw.decode()}]}
+
+    def _trial(self, snapshot, config, environment, files, key, policy, mutation=None, select=None):
+        """Run draft files before review. Returns per-test results by name, build problems and coverage."""
+        job = self._job(config, environment, 'run', units=self._units(files, select))
+        output = self._run(snapshot, job, seconds=max(300, policy.run_seconds))
+        tests, _, errors, coverage, _ = self._results(output, 'generated')
+        problems = {e.get('path') or e.get('module'): e['detail'] for e in errors}
+        return {'results': {t['id'].rpartition('::')[2]: {'status': t['status'], 'detail': t['detail'], 'memory_error': t['memory_error']} for t in tests},
+                'collection_error': '\n'.join(problems.values())[-8000:] if problems else None, 'file_errors': problems,
+                'coverage': self._coverage(coverage), 'fakes': {u['module']: u['build'].get('fakes') for u in output.get('units', [])}}
+
+    # ------------------------------------------------------------ suites
+
+    def generation_context(self, snapshot, config, environment):
+        from .cpp_generation import generation_context
+        return generation_context(snapshot, config, environment)
+
+    def generate_suite(self, snapshot, config, environment, request, key, policy):
+        from .cpp_generation import generate
+        self._check_environment(snapshot, config, environment)
+        return generate(snapshot, config, environment, request, key, policy,
+                        trial=lambda files, select=None: self._trial(snapshot, config, environment, files, key, policy, select=select),
+                        tracer=lambda files, failing: self._trace(snapshot, config, environment, files, failing))
+
+    def review_suite(self, snapshot, config, environment, suite, rejected, corrections, policy):
+        from .cpp_generation import review
+        return review(snapshot, config, environment, suite, rejected, corrections, policy,
+                      trial=lambda files, select=None: self._trial(snapshot, config, environment, files, suite['id'], policy, select=select),
+                      tracer=lambda files, failing: self._trace(snapshot, config, environment, files, failing))
+
+    def strengthen_suite(self, snapshot, config, environment, suite, strength, policy, key):
+        from .cpp_generation import strengthen
+        return strengthen(snapshot, config, environment, suite, strength, policy, key,
+                          trial=lambda files, select=None: self._trial(snapshot, config, environment, files, suite['id'], policy, select=select),
+                          tracer=lambda files, failing: self._trace(snapshot, config, environment, files, failing))
+
+    def validate_suite(self, snapshot, config, proposal, key):
+        from .cpp_generation import validate_proposal
+        return validate_proposal(snapshot, config, proposal, key)
+
+    def validate_suite_target(self, config, suite):
+        if config['component_root'] != suite['metadata']['component_root']:
+            raise ProviderError('Use the same component root when rerunning this approved suite.')
+
+    def _trace(self, snapshot, config, environment, files, failing):
+        """What each failing test really executed, line by line with variable values (ground truth for the judge)."""
+        traces = {}
+        for f in files:
+            names = [item['test'] for item in failing if item['path'] == f['path']][:8]
+            if not names:
+                continue
+            try:
+                job = self._job(config, environment, 'trace', units=self._units([f]), trace=names, memory_check=False)
+                traces.update(self._run(snapshot, job, seconds=240).get('traces', {}))
+            except (ProviderError, ValueError):
+                continue
+        return traces
+
+    def triage(self, snapshot, config, environment, files, failures, policy):
+        from .cpp_generation import source_context
+        from .python_quality import triage
+        items = []
+        for test in failures:
+            path, _, name = test['id'].rpartition('::')
+            items.append({'test': name, 'path': path, 'detail': test.get('detail', '')})
+        modules = {self.module_of(f['content']) for f in files if any(f['path'] == i['path'] for i in items)}
+        generated = [f for f in files if any(f['path'] == i['path'] for i in items)]
+        traces = self._trace(snapshot, config, environment, generated, items) if generated else {}
+        from .cpp_generation import C_JUDGE, comment_text, ground_verdicts
+        result = triage(source_context(snapshot, config, [m for m in modules if m]), files, items, policy.generation_seconds, traces, reasoned=True, guidance=C_JUDGE)
+        result['items'] = ground_verdicts(result['items'], comment_text(snapshot, config, [m for m in modules if m]))
+        return result
+
+    def measure_strength(self, snapshot, config, environment, suite, policy):
+        """Plant one small bug at a time in executed firmware lines and count how many the tests catch."""
+        from .cpp_mutation import apply, mutants, plain
+        self._check_environment(snapshot, config, environment)
+        report('strength', 'Running the tests on your unchanged code…')
+        base = self._trial(snapshot, config, environment, suite['files'], suite['id'], policy)
+        passing = {name for name, result in base['results'].items() if result['status'] == 'passed'}
+        if not passing:
+            raise ProviderError('No test passes on the current code, so there is nothing to measure. Review the failures first.')
+        files_cov = (base.get('coverage') or {}).get('files', {})
+        root = snapshot.path / config['component_root']
+        units = self._units(suite['files'])
+        targets = [u['module'] for u in units if (root / u['module']).is_file()]
+        plan, unreached = [], []
+        per_module = max(10, 80 // max(1, len(targets)))
+        for path in targets:
+            source = read(root / path)
+            executed = set(files_cov.get(path, {}).get('lines_executed', []))
+            everywhere = mutants(source, set(range(1, len(source.splitlines()) + 1)), per_module)
+            plan += [(path, source, m) for m in everywhere if m['line'] in executed]
+            unreached += [(path, m) for m in everywhere if m['line'] not in executed]
+        plan = plan[:80]
+        if not plan:
+            raise ProviderError('The tests do not run any of the firmware code they target, so nothing could be measured.')
+        survivors = [{'path': p, 'line': m['line'], 'code': m['code'], 'change': m['what'] + ' (no test runs this line)', 'explanation': plain(m, p), 'unreached': True}
+                     for p, m in unreached]
+        names = {}
+        for unit in units:
+            names[unit['module']] = sorted({n for n in passing})
+        mutant_list = [{'id': str(i), 'path': path, 'content': apply(source, m)} for i, (path, source, m) in enumerate(plan)]
+        report('strength', f'Planting {len(plan)} small bugs, one at a time, to see if the tests notice…', 0, len(plan))
+        job = self._job(config, environment, 'mutate', units=units, mutants=mutant_list, passing=names)
+        output = self._run(snapshot, job, seconds=max(900, policy.run_seconds), limit=8_000_000)
+        caught_ids = {m['id'] for m in output.get('mutants', []) if m['caught']}
+        caught = 0
+        for index, (path, source, mutant) in enumerate(plan):
+            if str(index) in caught_ids:
+                caught += 1
+            else:
+                survivors.append({'path': path, 'line': mutant['line'], 'code': mutant['code'], 'change': mutant['what'], 'explanation': plain(mutant, path)})
+        missing = {path: files_cov.get(path, {}).get('lines_missing', [])[:200] for path in targets if files_cov.get(path, {}).get('lines_missing')}
+        total = len(plan) + len(unreached)
+        return {'caught': caught, 'total': total, 'score': round(100 * caught / total), 'survivors': survivors, 'missing_lines': missing,
+                'unreached': len(unreached), 'line_coverage': (base.get('coverage') or {}).get('percent_covered_display'),
+                'modules': targets, 'tests_used': sorted(passing)}

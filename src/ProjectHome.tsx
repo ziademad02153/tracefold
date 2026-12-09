@@ -11,7 +11,7 @@ import {runJob,waitForJob,type Job} from './jobs'
 export type ProjectRun={id:string;session_id:string;status:string;completed_at:string;sha:string;summary?:{total:number;passed:number;failed:number;blocked:number;skipped:number;not_run:number}|null}
 export type ProjectSummary={repo:string;suite_count:number;test_count:number;run_count:number;latest_run:ProjectRun|null;suites:{id:string;function:string;path:string;test_count:number;created_at:string}[];runs:ProjectRun[]}
 
-export function ProjectNavigation({repo,active}:{repo:string;active:'overview'|'tests'|'runs'|'ai-review'}){
+export function ProjectNavigation({repo,active,language}:{repo:string;active:'overview'|'tests'|'runs'|'ai-review';language?:string}){
   const encoded=encodeURIComponent(repo)
   const local=repo.startsWith('local/')
   const name=local?repo.slice(6):repo.split('/').pop()||repo
@@ -19,7 +19,7 @@ export function ProjectNavigation({repo,active}:{repo:string;active:'overview'|'
     <p className="eyebrow breadcrumb"><a href="#projects">Projects</a> / {name}</p>
     <div className="project-title-row">
       <div><h2 className="project-title">{name}</h2>
-        <p className="project-meta">{local?'Folder on this computer':<>GitHub · {repo.split('/')[0]}</>} · Python</p></div>
+        <p className="project-meta">{local?'Folder on this computer':<>GitHub · {repo.split('/')[0]}</>}{language?' · '+language:''}</p></div>
       <ProjectActions repo={repo}/>
     </div>
     <nav className="project-tabs" aria-label="Project navigation">{([['overview','Overview','project'],['runs','Run history','runs'],['ai-review','Pull request review','ai-review']] as const).filter(([key])=>!(local&&key==='ai-review')).map(([key,label,route])=><a key={key} href={'#'+route+'/'+encoded} aria-current={active===key?'page':undefined}>{label}</a>)}</nav>
@@ -92,6 +92,7 @@ export function ProjectHome({repo}:{repo:string}){
 
   const encoded=encodeURIComponent(repo)
   const latestRun=profile?.runs.at(-1)
+  const firmware=profile?.provider_id==='c-host'
   const latestSummary=latestRun?.summary
   const totalVerified=latestSummary?.passed??(activity?.latest_run?.summary?.passed??0)
   const hasFailures=Boolean(latestSummary?.failed&&latestSummary.failed>0)
@@ -106,9 +107,9 @@ export function ProjectHome({repo}:{repo:string}){
       // A folder on this computer changes as people edit it: always test its current files.
       let activeProf=repo.startsWith('local/')?undefined:profile
       if(!activeProf){
-        setActionBusy('Step 1 of 3 · Reading the project and detecting its Python setup…')
+        setActionBusy('Step 1 of 3 · Reading the project and detecting its language and setup…')
         const targetRef = repo.startsWith('local/') ? 'local' : 'main'
-        const disc=await api<{source:any;provider_id:string;discovery:any}>('executions/discover',{repo,ref:targetRef,provider_id:'python-pytest',component:'.'},'POST')
+        const disc=await api<{source:any;provider_id:string;discovery:any}>('executions/discover',{repo,ref:targetRef,provider_id:'auto',component:'.'},'POST')
         const defaultCfg = disc.discovery?.recommended_config || {
           component_root:'.',
           runtime:disc.discovery?.recommended_runtime||'3.11',
@@ -117,11 +118,12 @@ export function ProjectHome({repo}:{repo:string}){
           install_project:false,
           extras:[]
         }
-        activeProf=await api<ExecutionProfile>('executions/profiles',{repo,requested_ref:targetRef,ref:targetRef,provider_id:'python-pytest',config:defaultCfg},'POST')
+        activeProf=await api<ExecutionProfile>('executions/profiles',{repo,requested_ref:targetRef,ref:targetRef,provider_id:disc.provider_id,config:defaultCfg},'POST')
         setProfile(activeProf)
       }
       setActionBusy(activeProf.environment
         ?'Step 2 of 3 · Generating draft tests module by module with the company model. Large projects can take several minutes…'
+        :activeProf.provider_id==='c-host'?'Step 2 of 3 · Checking that each firmware file builds with fake hardware, then generating draft tests. This can take several minutes…'
         :'Step 2 of 3 · Installing dependencies into an isolated environment, then generating draft tests. This can take several minutes…')
       setActionBusy('')
       const updated=await runJob<ExecutionProfile&{draft_suite_id?:string}>('executions/profiles/'+activeProf.id+'/auto-pipeline',{profile_hash:activeProf.profile_hash,depth:chosenDepth},setJob as (j:Job)=>void)
@@ -174,7 +176,7 @@ export function ProjectHome({repo}:{repo:string}){
 
   return <div className="project-home">
 
-    <ProjectNavigation repo={repo} active="overview"/>
+    <ProjectNavigation repo={repo} active="overview" language={profile?(firmware?'C / C++ firmware':'Python'):undefined}/>
 
     {loading&&<p role="status">Loading project…</p>}
     {actionBusy&&<p className="progress" role="status">{actionBusy}</p>}
@@ -219,9 +221,12 @@ export function ProjectHome({repo}:{repo:string}){
         </fieldset>
         <div className="test-types" aria-label="Types of testing included">
           <span className="test-types-title">Included:</span>
-          {[['Unit','each function on its own'],['Integration','parts working together'],['API','requests and responses (web/API projects)'],
+          {(firmware?[['Unit','each firmware function on its own'],['Hardware fakes','every HAL/driver call is faked and checked'],['Registers','register values set and read by the tests'],
+            ['Interrupts','interrupt handlers called directly'],['Boundary / Edge cases','values exactly at the limits'],['Fault injection','failed sensors, timeouts and error codes from the hardware'],
+            ['Memory safety','buffer overruns, use after free, undefined behaviour'],['Regression','the same tests re-check every change'],['Mutation','Protection score: planted mistakes the tests must catch']]
+           :[['Unit','each function on its own'],['Integration','parts working together'],['API','requests and responses (web/API projects)'],
             ['Boundary / Edge cases','values exactly at the limits'],['Negative','wrong or missing input is rejected'],['Fault injection','simulated failures: lost sensor, missing file, no network'],
-            ['Regression','the same tests re-check every change'],['Smoke','the program loads and starts'],['Mutation','Protection score: planted mistakes the tests must catch']].map(([t,h])=><span key={t} className="type-chip" title={h}>✓ {t}</span>)}
+            ['Regression','the same tests re-check every change'],['Smoke','the program loads and starts'],['Mutation','Protection score: planted mistakes the tests must catch']]).map(([t,h])=><span key={t} className="type-chip" title={h}>✓ {t}</span>)}
           {chosenDepth==='thorough'&&<span className="type-chip extra" title="extra tests for code the first tests did not reach">✓ Coverage gaps</span>}
         </div>
         <button className={'button '+(drafts.length?'secondary':'primary-cta')} disabled={!!actionBusy||!!job} onClick={handleAutoPipeline}>
@@ -261,8 +266,8 @@ export function ProjectHome({repo}:{repo:string}){
       </article>
       <article className="metric-card">
         <p className="metric-label">Where tests run</p>
-        <strong className="metric-value" style={{fontSize:'20px'}}>{!profile?.environment?'Set up on first run':profile.environment.target==='docker-linux'?'Sealed container':'Separate environment'}</strong>
-        <span className="metric-note">{profile?.environment?.target==='docker-linux'?'Fully isolated from this computer':'Your own Python setup is never changed'}</span>
+        <strong className="metric-value" style={{fontSize:'20px'}}>{!profile?.environment?'Set up on first run':['docker-linux','docker-cpp'].includes(String(profile.environment.target))?'Sealed container':'Separate environment'}</strong>
+        <span className="metric-note">{firmware?'Built on this computer with fake hardware; no board needed':profile?.environment?.target==='docker-linux'?'Fully isolated from this computer':'Your own Python setup is never changed'}</span>
       </article>
     </section>
 

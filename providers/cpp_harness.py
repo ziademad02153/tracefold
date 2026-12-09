@@ -1,0 +1,2003 @@
+"""Builds and runs C/C++ firmware tests on the host, inside the tracefold-cpp container.
+
+Runs with the project mounted read-only at /source and this job at /control/job.json.
+Standard library only. One module is compiled for real; everything it calls outside
+itself is replaced by an automatic fake (link seam), so tests can control and inspect
+hardware calls without a device. Memory-mapped registers are backed by ordinary RAM.
+
+Each test runs in its own process, so a crash or endless loop affects only that test
+and module-level state starts fresh every time.
+"""
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+UNITY = Path('/opt/tracefold/unity')
+FFF = Path('/opt/tracefold/fff')
+WORK = Path('/tmp/tf')
+SHIM = WORK / 'shim'
+C_EXT = ('.c',)
+CXX_EXT = ('.cpp', '.cc', '.cxx', '.ino')
+TEST_FN = re.compile(r'^\s*void\s+(test\w*)\s*\(\s*(?:void)?\s*\)\s*\{', re.M)
+GTEST = re.compile(r'^\s*(?:TEST|TEST_F|TEST_P)\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)', re.M)
+UNDEFINED = re.compile(r"undefined reference to [`']([^'`]+)'")
+MULTIPLE = re.compile(r"multiple definition of [`']([^'`]+)'")
+MISSING_HEADER = re.compile(r'fatal error: ([^:\n]+): No such file or directory')
+UNITY_LINE = re.compile(r'^(.*?):(\d+):(\w+):(PASS|FAIL|IGNORE)(?::\s?(.*))?$', re.M)
+SANITIZER = re.compile(r'(==\d+==ERROR: AddressSanitizer: .*|runtime error: .*)')
+ANSI = re.compile(r'\x1b\[[0-9;]*m')
+LIBRARY_PREFIXES = ('Unity', 'UNITY_', 'unity', 'setUp', 'tearDown', 'main', '__gcov', '__asan', '__ubsan', '_GLOBAL', 'fff', 'tf_')
+
+
+def sh(args, cwd=None, timeout=120, env=None):
+    """Run a command; output goes to a file so helper processes left behind cannot hold it open."""
+    started = time.monotonic()
+    with tempfile.TemporaryFile() as sink:
+        proc = subprocess.Popen(args, cwd=cwd, stdout=sink, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+        try:
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            code = None
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        if code is None:
+            proc.wait()
+        sink.seek(0)
+        out = ANSI.sub('', sink.read().decode(errors='replace'))
+    return code, out, time.monotonic() - started
+
+
+# ---------------------------------------------------------------- host shims
+
+HOST_H = r'''
+/* Tracefold host build: included before every file. */
+#ifndef TRACEFOLD_HOST_H
+#define TRACEFOLD_HOST_H
+#define TRACEFOLD_HOST 1
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern unsigned char tf_avr_io[0x10000];
+void tf_reset_registers(void);
+#ifdef __cplusplus
+}
+#endif
+#endif
+'''
+
+HOST_C = r'''
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <string.h>
+#include <sys/mman.h>
+unsigned char tf_avr_io[0x10000];
+/* Peripheral address windows of common microcontrollers (STM32, nRF, ESP32, SAM, Cortex-M core).
+   Mapping them as ordinary memory lets register code run; tests read and write the same registers. */
+static const struct { uintptr_t start, size; } tf_windows[] = {
+    {0x3FF00000u, 0x20200000u},  /* ESP32 DPORT .. STM32/nRF/SAM peripherals .. ESP32-S3/C3 0x6000_0000 */
+    {0xA0000000u, 0x00100000u},  /* STM32 FMC/QSPI control */
+    {0xE0000000u, 0x00100000u},  /* Cortex-M system control: NVIC, SysTick, SCB */
+};
+static unsigned char tf_mapped[sizeof tf_windows / sizeof tf_windows[0]];
+void tf_reset_registers(void) {
+    /* Registers read as zero at the start of every test; untouched pages cost nothing. */
+    for (unsigned i = 0; i < sizeof tf_windows / sizeof tf_windows[0]; i++)
+        if (tf_mapped[i]) madvise((void *)tf_windows[i].start, tf_windows[i].size, MADV_DONTNEED);
+    memset(tf_avr_io, 0, sizeof tf_avr_io);
+}
+extern void __gcov_dump(void) __attribute__((weak));
+extern void __sanitizer_set_death_callback(void (*callback)(void)) __attribute__((weak));
+static void tf_save_coverage(void) { if (__gcov_dump) __gcov_dump(); }
+__attribute__((constructor)) static void tf_map_registers(void) {
+    /* Lines a test ran before a memory error still count as covered. */
+    if (__sanitizer_set_death_callback) __sanitizer_set_death_callback(tf_save_coverage);
+    /* Never replaces an existing mapping: if an address range is taken, that window is simply not provided. */
+    for (unsigned i = 0; i < sizeof tf_windows / sizeof tf_windows[0]; i++) {
+        void *at = mmap((void *)tf_windows[i].start, tf_windows[i].size, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE, -1, 0);
+        tf_mapped[i] = at == (void *)tf_windows[i].start;
+        if (at != MAP_FAILED && !tf_mapped[i]) munmap(at, tf_windows[i].size);
+    }
+}
+'''
+
+CMSIS_COMPILER = r'''
+/* Host replacement for the CMSIS compiler layer: intrinsics become plain C, interrupt state is observable. */
+#ifndef TF_CMSIS_COMPILER_H
+#define TF_CMSIS_COMPILER_H
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct { uint32_t primask, faultmask, basepri, control, msp, psp, wfi_count, nop_count; } tf_cpu_t;
+extern tf_cpu_t tf_cpu;
+#ifdef __cplusplus
+}
+#endif
+#ifndef __ASM
+#define __ASM __asm
+#endif
+#ifndef __INLINE
+#define __INLINE inline
+#endif
+#ifndef __STATIC_INLINE
+#define __STATIC_INLINE static inline
+#endif
+#ifndef __STATIC_FORCEINLINE
+#define __STATIC_FORCEINLINE static inline
+#endif
+#ifndef __NO_RETURN
+#define __NO_RETURN __attribute__((__noreturn__))
+#endif
+#ifndef __USED
+#define __USED __attribute__((used))
+#endif
+#ifndef __WEAK
+#define __WEAK __attribute__((weak))
+#endif
+#ifndef __PACKED
+#define __PACKED __attribute__((packed, aligned(1)))
+#endif
+#ifndef __PACKED_STRUCT
+#define __PACKED_STRUCT struct __attribute__((packed, aligned(1)))
+#endif
+#ifndef __PACKED_UNION
+#define __PACKED_UNION union __attribute__((packed, aligned(1)))
+#endif
+#ifndef __ALIGNED
+#define __ALIGNED(x) __attribute__((aligned(x)))
+#endif
+#ifndef __RESTRICT
+#define __RESTRICT __restrict
+#endif
+#ifndef __COMPILER_BARRIER
+#define __COMPILER_BARRIER() __asm__ volatile("" ::: "memory")
+#endif
+#ifndef __UNALIGNED_UINT32
+#define __UNALIGNED_UINT32(x) (*(uint32_t *)(x))
+#endif
+#define __UNALIGNED_UINT16_READ(addr) (*(const uint16_t *)(addr))
+#define __UNALIGNED_UINT16_WRITE(addr, val) ((*(uint16_t *)(addr)) = (val))
+#define __UNALIGNED_UINT32_READ(addr) (*(const uint32_t *)(addr))
+#define __UNALIGNED_UINT32_WRITE(addr, val) ((*(uint32_t *)(addr)) = (val))
+#define __PROGRAM_START main
+#define __INITIAL_SP tf_initial_sp
+#define __STACK_LIMIT tf_stack_limit
+#define __VECTOR_TABLE tf_vector_table
+#define __VECTOR_TABLE_ATTRIBUTE
+static inline void __NOP(void) { tf_cpu.nop_count++; }
+static inline void __WFI(void) { tf_cpu.wfi_count++; }
+static inline void __WFE(void) { tf_cpu.wfi_count++; }
+static inline void __SEV(void) {}
+static inline void __ISB(void) {}
+static inline void __DSB(void) {}
+static inline void __DMB(void) {}
+#define __BKPT(value) ((void)(value))
+static inline uint32_t __REV(uint32_t v) { return __builtin_bswap32(v); }
+static inline uint32_t __REV16(uint32_t v) { return ((v & 0xFF00FF00u) >> 8) | ((v & 0x00FF00FFu) << 8); }
+static inline int16_t __REVSH(int16_t v) { return (int16_t)__builtin_bswap16((uint16_t)v); }
+static inline uint32_t __ROR(uint32_t v, uint32_t n) { n %= 32u; return n ? (v >> n) | (v << (32u - n)) : v; }
+static inline uint32_t __RBIT(uint32_t v) { uint32_t r = 0; for (int i = 0; i < 32; i++) { r = (r << 1) | (v & 1u); v >>= 1; } return r; }
+static inline uint8_t __CLZ(uint32_t v) { return v ? (uint8_t)__builtin_clz(v) : 32u; }
+static inline int32_t __SSAT(int32_t v, uint32_t sat) { int32_t max = (int32_t)((1u << (sat - 1u)) - 1u), min = -max - 1; return v > max ? max : v < min ? min : v; }
+static inline uint32_t __USAT(int32_t v, uint32_t sat) { uint32_t max = (1u << sat) - 1u; return v < 0 ? 0u : (uint32_t)v > max ? max : (uint32_t)v; }
+static inline uint32_t __LDREXW(volatile uint32_t *a) { return *a; }
+static inline uint16_t __LDREXH(volatile uint16_t *a) { return *a; }
+static inline uint8_t __LDREXB(volatile uint8_t *a) { return *a; }
+static inline uint32_t __STREXW(uint32_t v, volatile uint32_t *a) { *a = v; return 0u; }
+static inline uint32_t __STREXH(uint16_t v, volatile uint16_t *a) { *a = v; return 0u; }
+static inline uint32_t __STREXB(uint8_t v, volatile uint8_t *a) { *a = v; return 0u; }
+static inline void __CLREX(void) {}
+static inline void __enable_irq(void) { tf_cpu.primask = 0u; }
+static inline void __disable_irq(void) { tf_cpu.primask = 1u; }
+static inline void __enable_fault_irq(void) { tf_cpu.faultmask = 0u; }
+static inline void __disable_fault_irq(void) { tf_cpu.faultmask = 1u; }
+static inline uint32_t __get_PRIMASK(void) { return tf_cpu.primask; }
+static inline void __set_PRIMASK(uint32_t v) { tf_cpu.primask = v; }
+static inline uint32_t __get_FAULTMASK(void) { return tf_cpu.faultmask; }
+static inline void __set_FAULTMASK(uint32_t v) { tf_cpu.faultmask = v; }
+static inline uint32_t __get_BASEPRI(void) { return tf_cpu.basepri; }
+static inline void __set_BASEPRI(uint32_t v) { tf_cpu.basepri = v; }
+static inline void __set_BASEPRI_MAX(uint32_t v) { if (v && (!tf_cpu.basepri || v < tf_cpu.basepri)) tf_cpu.basepri = v; }
+static inline uint32_t __get_CONTROL(void) { return tf_cpu.control; }
+static inline void __set_CONTROL(uint32_t v) { tf_cpu.control = v; }
+static inline uint32_t __get_MSP(void) { return tf_cpu.msp; }
+static inline void __set_MSP(uint32_t v) { tf_cpu.msp = v; }
+static inline uint32_t __get_PSP(void) { return tf_cpu.psp; }
+static inline void __set_PSP(uint32_t v) { tf_cpu.psp = v; }
+static inline uint32_t __get_IPSR(void) { return 0u; }
+static inline uint32_t __get_APSR(void) { return 0u; }
+static inline uint32_t __get_xPSR(void) { return 0u; }
+static inline uint32_t __get_FPSCR(void) { return 0u; }
+static inline void __set_FPSCR(uint32_t v) { (void)v; }
+#endif
+'''
+
+CPU_C = '#include "cmsis_compiler.h"\ntf_cpu_t tf_cpu;\n'
+
+AVR_SFR = r'''
+/* The toolchain's definitions, with register access redirected to an ordinary array on the host. */
+#include_next <avr/sfr_defs.h>
+#include <stdint.h>
+#include "tracefold_host.h"
+#undef _MMIO_BYTE
+#undef _MMIO_WORD
+#undef _MMIO_DWORD
+#undef _SFR_MEM_ADDR
+#undef _SFR_IO_REG_P
+#define _MMIO_BYTE(mem_addr) (*(volatile uint8_t *)(tf_avr_io + (mem_addr)))
+#define _MMIO_WORD(mem_addr) (*(volatile uint16_t *)(tf_avr_io + (mem_addr)))
+#define _MMIO_DWORD(mem_addr) (*(volatile uint32_t *)(tf_avr_io + (mem_addr)))
+#define _SFR_MEM_ADDR(sfr) ((uint16_t)((volatile uint8_t *)&(sfr) - tf_avr_io))
+#define _SFR_IO_REG_P(sfr) (_SFR_MEM_ADDR(sfr) < 0x40 + __SFR_OFFSET)
+'''
+
+AVR_FILES = {
+    'avr/interrupt.h': '#ifndef TF_AVR_INTERRUPT_H\n#define TF_AVR_INTERRUPT_H\n#include <avr/io.h>\nextern volatile uint8_t tf_avr_interrupts;\n'
+                       '#define sei() (tf_avr_interrupts = 1)\n#define cli() (tf_avr_interrupts = 0)\n'
+                       '/* An interrupt handler becomes a normal function the test can call. */\n'
+                       '#define ISR(vector, ...) void vector(void); void vector(void)\n#define ISR_BLOCK\n#define ISR_NOBLOCK\n#define ISR_NAKED\n'
+                       '#define ISR_ALIASOF(v)\n#define EMPTY_INTERRUPT(vector) void vector(void) {}\n#define reti()\n#endif\n',
+    'avr/pgmspace.h': '#ifndef TF_AVR_PGMSPACE_H\n#define TF_AVR_PGMSPACE_H\n#include <stdint.h>\n#include <string.h>\n#define PROGMEM\n#define PGM_P const char *\n'
+                      '#define PSTR(s) (s)\n#define pgm_read_byte(a) (*(const uint8_t *)(a))\n#define pgm_read_word(a) (*(const uint16_t *)(a))\n'
+                      '#define pgm_read_dword(a) (*(const uint32_t *)(a))\n#define pgm_read_float(a) (*(const float *)(a))\n#define pgm_read_ptr(a) (*(void * const *)(a))\n'
+                      '#define pgm_read_byte_near pgm_read_byte\n#define pgm_read_word_near pgm_read_word\n#define memcpy_P memcpy\n#define strcpy_P strcpy\n'
+                      '#define strncpy_P strncpy\n#define strcmp_P strcmp\n#define strlen_P strlen\n#define sprintf_P sprintf\n#define snprintf_P snprintf\n#endif\n',
+    'util/delay.h': '#ifndef TF_UTIL_DELAY_H\n#define TF_UTIL_DELAY_H\nvoid _delay_ms(double ms);\nvoid _delay_us(double us);\n#endif\n',
+    'avr/wdt.h': '#ifndef TF_AVR_WDT_H\n#define TF_AVR_WDT_H\n#include <stdint.h>\nvoid wdt_enable(uint8_t timeout);\nvoid wdt_disable(void);\nvoid wdt_reset(void);\n'
+                 '#define WDTO_15MS 0\n#define WDTO_30MS 1\n#define WDTO_60MS 2\n#define WDTO_120MS 3\n#define WDTO_250MS 4\n#define WDTO_500MS 5\n#define WDTO_1S 6\n'
+                 '#define WDTO_2S 7\n#define WDTO_4S 8\n#define WDTO_8S 9\n#endif\n',
+    'avr/sleep.h': '#ifndef TF_AVR_SLEEP_H\n#define TF_AVR_SLEEP_H\n#include <stdint.h>\nvoid set_sleep_mode(uint8_t mode);\nvoid sleep_mode(void);\nvoid sleep_enable(void);\n'
+                   'void sleep_disable(void);\nvoid sleep_cpu(void);\n#define SLEEP_MODE_IDLE 0\n#define SLEEP_MODE_PWR_DOWN 2\n#define SLEEP_MODE_PWR_SAVE 3\n'
+                   '#define SLEEP_MODE_STANDBY 6\n#endif\n',
+    'avr/eeprom.h': '#ifndef TF_AVR_EEPROM_H\n#define TF_AVR_EEPROM_H\n#include <stdint.h>\n#include <stddef.h>\n#define EEMEM\n'
+                    'uint8_t eeprom_read_byte(const uint8_t *p);\nvoid eeprom_write_byte(uint8_t *p, uint8_t v);\nvoid eeprom_update_byte(uint8_t *p, uint8_t v);\n'
+                    'uint16_t eeprom_read_word(const uint16_t *p);\nvoid eeprom_write_word(uint16_t *p, uint16_t v);\nvoid eeprom_update_word(uint16_t *p, uint16_t v);\n'
+                    'uint32_t eeprom_read_dword(const uint32_t *p);\nvoid eeprom_write_dword(uint32_t *p, uint32_t v);\nvoid eeprom_update_dword(uint32_t *p, uint32_t v);\n'
+                    'void eeprom_read_block(void *d, const void *s, size_t n);\nvoid eeprom_write_block(const void *s, void *d, size_t n);\n'
+                    'void eeprom_update_block(const void *s, void *d, size_t n);\n#endif\n',
+    'avr/sfr_defs.h': AVR_SFR,
+}
+AVR_C = '#include <stdint.h>\nvolatile uint8_t tf_avr_interrupts;\n'
+
+ARDUINO_H = r'''
+#ifndef TF_ARDUINO_H
+#define TF_ARDUINO_H
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
+#include <math.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <ctype.h>
+#include <time.h>
+#include "tracefold_host.h"
+#ifndef ARDUINO
+#define ARDUINO 10819
+#endif
+typedef uint8_t byte;
+typedef bool boolean;
+typedef unsigned int word;
+#define HIGH 0x1
+#define LOW 0x0
+#define INPUT 0x0
+#define OUTPUT 0x1
+#define INPUT_PULLUP 0x2
+#define INPUT_PULLDOWN 0x09
+#define OUTPUT_OPEN_DRAIN 0x13
+#define ANALOG 0xC0
+#define LED_BUILTIN 13
+#define CHANGE 1
+#define FALLING 2
+#define RISING 3
+#define ONLOW 4
+#define ONHIGH 5
+#define A0 14
+#define A1 15
+#define A2 16
+#define A3 17
+#define A4 18
+#define A5 19
+#define A6 20
+#define A7 21
+#define PI 3.1415926535897932384626433832795
+#define HALF_PI 1.5707963267948966192313216916398
+#define TWO_PI 6.283185307179586476925286766559
+#define DEG_TO_RAD 0.017453292519943295769236907684886
+#define RAD_TO_DEG 57.295779513082320876798154814105
+#define radians(deg) ((deg) * DEG_TO_RAD)
+#define degrees(rad) ((rad) * RAD_TO_DEG)
+#define sq(x) ((x) * (x))
+#define constrain(amt, low, high) ((amt) < (low) ? (low) : ((amt) > (high) ? (high) : (amt)))
+#define bitRead(value, bit) (((value) >> (bit)) & 0x01)
+#define bitSet(value, bit) ((value) |= (1UL << (bit)))
+#define bitClear(value, bit) ((value) &= ~(1UL << (bit)))
+#define bitWrite(value, bit, bitvalue) ((bitvalue) ? bitSet(value, bit) : bitClear(value, bit))
+#define bit(b) (1UL << (b))
+#define lowByte(w) ((uint8_t)((w) & 0xff))
+#define highByte(w) ((uint8_t)((w) >> 8))
+#define digitalPinToInterrupt(p) (p)
+#define F(s) (s)
+#define PSTR(s) (s)
+#define PROGMEM
+#define PGM_P const char *
+#define pgm_read_byte(addr) (*(const unsigned char *)(addr))
+#define pgm_read_word(addr) (*(const unsigned short *)(addr))
+#define pgm_read_dword(addr) (*(const unsigned long *)(addr))
+#define pgm_read_float(addr) (*(const float *)(addr))
+#define pgm_read_ptr(addr) (*(void *const *)(addr))
+#define strlen_P strlen
+#define strcpy_P strcpy
+#define strncpy_P strncpy
+#define strcmp_P strcmp
+#define strncmp_P strncmp
+#define memcpy_P memcpy
+#define sprintf_P sprintf
+#define snprintf_P snprintf
+#define IRAM_ATTR
+#define ICACHE_RAM_ATTR
+#define DRAM_ATTR
+#define RTC_DATA_ATTR
+#define WORD_ALIGNED_ATTR
+#ifdef __cplusplus
+extern "C" {
+#endif
+void pinMode(uint8_t pin, uint8_t mode);
+void digitalWrite(uint8_t pin, uint8_t val);
+int digitalRead(uint8_t pin);
+int analogRead(uint8_t pin);
+void analogWrite(uint8_t pin, int val);
+void analogReadResolution(uint8_t bits);
+uint32_t analogReadMilliVolts(uint8_t pin);
+unsigned long millis(void);
+unsigned long micros(void);
+void delay(unsigned long ms);
+void delayMicroseconds(unsigned int us);
+void yield(void);
+void attachInterrupt(uint8_t interrupt, void (*isr)(void), int mode);
+void detachInterrupt(uint8_t interrupt);
+void tone(uint8_t pin, unsigned int frequency, unsigned long duration);
+void noTone(uint8_t pin);
+unsigned long pulseIn(uint8_t pin, uint8_t state, unsigned long timeout);
+uint8_t shiftIn(uint8_t data_pin, uint8_t clock_pin, uint8_t bit_order);
+void shiftOut(uint8_t data_pin, uint8_t clock_pin, uint8_t bit_order, uint8_t val);
+void interrupts(void);
+void noInterrupts(void);
+void randomSeed(unsigned long seed);
+int64_t esp_timer_get_time(void);
+#ifdef __cplusplus
+}
+long map(long x, long in_min, long in_max, long out_min, long out_max);
+long random(long howbig);
+long random(long howsmall, long howbig);
+#include "tf_arduino_core.h"
+#endif
+#endif
+'''
+ARDUINO_CORE_H = r'''/* Tracefold stand-in for the Arduino / ESP32 Arduino core (C++ part): String, Print/Stream, Serial, Wire, SPI, WiFi,
+ * EEPROM, Preferences and ESP. Everything runs in memory; tests can read what was sent and queue what is received:
+ *   Serial.output / Serial.input, Wire.sent / Wire.incoming, SPI.sent / SPI.incoming, WiFi.state, client.sent / client.received */
+#pragma once
+#include <algorithm>
+#include <cctype>
+#include <cstdarg>
+#include <cstdlib>
+#include <iterator>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+#define DEC 10
+#define HEX 16
+#define OCT 8
+#define BIN 2
+
+template <class A, class B> inline auto min(const A& a, const B& b) -> decltype(a < b ? a : b) { return b < a ? b : a; }
+template <class A, class B> inline auto max(const A& a, const B& b) -> decltype(a < b ? a : b) { return a < b ? b : a; }
+
+class __FlashStringHelper;
+#undef F
+#define F(s) (reinterpret_cast<const __FlashStringHelper *>(s))
+#define FPSTR(p) (reinterpret_cast<const __FlashStringHelper *>(p))
+
+inline std::string tf_number(unsigned long long v, int base) {
+    if (base < 2 || base > 36) base = 10;
+    if (v == 0) return "0";
+    std::string s;
+    while (v) { int d = (int)(v % base); s.insert(s.begin(), (char)(d < 10 ? '0' + d : 'A' + d - 10)); v /= base; }
+    return s;
+}
+inline std::string tf_signed(long long v, int base) {
+    if (base == 10 && v < 0) return "-" + tf_number((unsigned long long)(-(v + 1)) + 1, 10);
+    return tf_number((unsigned long long)v, base);
+}
+inline std::string tf_float(double v, int digits) {
+    char b[64];
+    std::snprintf(b, sizeof b, "%.*f", digits < 0 ? 2 : digits, v);
+    return b;
+}
+
+class String {
+public:
+    String(const char *s = "") : s_(s ? s : "") {}
+    String(const std::string &s) : s_(s) {}
+    String(const __FlashStringHelper *f) : s_(f ? reinterpret_cast<const char *>(f) : "") {}
+    String(const String &) = default;
+    String(String &&) = default;
+    String &operator=(const String &) = default;
+    String &operator=(String &&) = default;
+    String &operator=(const char *s) { s_ = s ? s : ""; return *this; }
+    explicit String(char c) : s_(1, c) {}
+    explicit String(unsigned char v, unsigned char base = 10) : s_(tf_number(v, base)) {}
+    explicit String(int v, unsigned char base = 10) : s_(tf_signed(v, base)) {}
+    explicit String(unsigned int v, unsigned char base = 10) : s_(tf_number(v, base)) {}
+    explicit String(long v, unsigned char base = 10) : s_(tf_signed(v, base)) {}
+    explicit String(unsigned long v, unsigned char base = 10) : s_(tf_number(v, base)) {}
+    explicit String(long long v, unsigned char base = 10) : s_(tf_signed(v, base)) {}
+    explicit String(unsigned long long v, unsigned char base = 10) : s_(tf_number(v, base)) {}
+    explicit String(float v, unsigned char decimals = 2) : s_(tf_float(v, decimals)) {}
+    explicit String(double v, unsigned char decimals = 2) : s_(tf_float(v, decimals)) {}
+
+    unsigned int length() const { return (unsigned int)s_.size(); }
+    bool isEmpty() const { return s_.empty(); }
+    const char *c_str() const { return s_.c_str(); }
+    const std::string &str() const { return s_; }
+    bool reserve(unsigned int n) { s_.reserve(n); return true; }
+    char charAt(unsigned int i) const { return i < s_.size() ? s_[i] : 0; }
+    void setCharAt(unsigned int i, char c) { if (i < s_.size()) s_[i] = c; }
+    char operator[](unsigned int i) const { return charAt(i); }
+    char &operator[](unsigned int i) { static char dummy; return i < s_.size() ? s_[i] : (dummy = 0); }
+    char *begin() { return &s_[0]; }
+    char *end() { return &s_[0] + s_.size(); }
+    const char *begin() const { return s_.c_str(); }
+    const char *end() const { return s_.c_str() + s_.size(); }
+
+    bool concat(const String &o) { s_ += o.s_; return true; }
+    bool concat(const char *o) { if (!o) return false; s_ += o; return true; }
+    bool concat(const __FlashStringHelper *o) { return concat(reinterpret_cast<const char *>(o)); }
+    bool concat(char c) { s_ += c; return true; }
+    bool concat(bool v) { s_ += v ? "1" : "0"; return true; }
+    template <class T, typename std::enable_if<std::is_arithmetic<T>::value, int>::type = 0> bool concat(T v) { s_ += String(v).s_; return true; }
+    template <class T> String &operator+=(const T &v) { concat(v); return *this; }
+    friend String operator+(const char *a, const String &b) { String r(a); r += b; return r; }
+    friend String operator+(const __FlashStringHelper *a, const String &b) { String r(a); r += b; return r; }
+    template <class T> friend String operator+(String a, const T &b) { a += b; return a; }
+
+    int compareTo(const String &o) const { return s_.compare(o.s_); }
+    bool equals(const String &o) const { return s_ == o.s_; }
+    bool equals(const char *o) const { return o && s_ == o; }
+    bool equalsIgnoreCase(const String &o) const {
+        if (s_.size() != o.s_.size()) return false;
+        for (size_t i = 0; i < s_.size(); i++) if (std::tolower((unsigned char)s_[i]) != std::tolower((unsigned char)o.s_[i])) return false;
+        return true;
+    }
+    bool operator==(const String &o) const { return s_ == o.s_; }
+    bool operator==(const char *o) const { return equals(o); }
+    bool operator!=(const String &o) const { return s_ != o.s_; }
+    bool operator!=(const char *o) const { return !equals(o); }
+    bool operator<(const String &o) const { return s_ < o.s_; }
+    bool operator>(const String &o) const { return s_ > o.s_; }
+    bool operator<=(const String &o) const { return s_ <= o.s_; }
+    bool operator>=(const String &o) const { return s_ >= o.s_; }
+    bool startsWith(const String &p, unsigned int from = 0) const { return from <= s_.size() && s_.compare(from, p.s_.size(), p.s_) == 0; }
+    bool endsWith(const String &p) const { return p.s_.size() <= s_.size() && s_.compare(s_.size() - p.s_.size(), p.s_.size(), p.s_) == 0; }
+    int indexOf(char c, unsigned int from = 0) const { auto p = s_.find(c, from); return p == std::string::npos ? -1 : (int)p; }
+    int indexOf(const String &t, unsigned int from = 0) const { auto p = s_.find(t.s_, from); return p == std::string::npos ? -1 : (int)p; }
+    int lastIndexOf(char c) const { auto p = s_.rfind(c); return p == std::string::npos ? -1 : (int)p; }
+    int lastIndexOf(const String &t) const { auto p = s_.rfind(t.s_); return p == std::string::npos ? -1 : (int)p; }
+    String substring(unsigned int from) const { return from >= s_.size() ? String() : String(s_.substr(from)); }
+    String substring(unsigned int from, unsigned int to) const {
+        if (from > to) std::swap(from, to);
+        if (from >= s_.size()) return String();
+        return String(s_.substr(from, std::min<size_t>(to, s_.size()) - from));
+    }
+    void replace(char a, char b) { std::replace(s_.begin(), s_.end(), a, b); }
+    void replace(const String &a, const String &b) {
+        if (a.s_.empty()) return;
+        size_t p = 0;
+        while ((p = s_.find(a.s_, p)) != std::string::npos) { s_.replace(p, a.s_.size(), b.s_); p += b.s_.size(); }
+    }
+    void remove(unsigned int index) { if (index < s_.size()) s_.erase(index); }
+    void remove(unsigned int index, unsigned int count) { if (index < s_.size()) s_.erase(index, count); }
+    void toLowerCase() { for (auto &c : s_) c = (char)std::tolower((unsigned char)c); }
+    void toUpperCase() { for (auto &c : s_) c = (char)std::toupper((unsigned char)c); }
+    void trim() {
+        size_t a = s_.find_first_not_of(" \t\r\n\f\v");
+        if (a == std::string::npos) { s_.clear(); return; }
+        s_ = s_.substr(a, s_.find_last_not_of(" \t\r\n\f\v") - a + 1);
+    }
+    long toInt() const { return std::strtol(s_.c_str(), nullptr, 10); }
+    float toFloat() const { return std::strtof(s_.c_str(), nullptr); }
+    double toDouble() const { return std::strtod(s_.c_str(), nullptr); }
+    void toCharArray(char *buf, unsigned int size, unsigned int index = 0) const { getBytes((unsigned char *)buf, size, index); }
+    void getBytes(unsigned char *buf, unsigned int size, unsigned int index = 0) const {
+        if (!size || !buf) return;
+        if (index >= s_.size()) { buf[0] = 0; return; }
+        size_t n = std::min<size_t>(size - 1, s_.size() - index);
+        std::memcpy(buf, s_.c_str() + index, n);
+        buf[n] = 0;
+    }
+
+private:
+    std::string s_;
+};
+typedef String StringSumHelper;
+
+class Print {
+public:
+    virtual ~Print() = default;
+    virtual size_t write(uint8_t c) = 0;
+    virtual size_t write(const uint8_t *b, size_t n) { size_t k = 0; while (n--) k += write(*b++); return k; }
+    size_t write(const char *s) { return s ? write((const uint8_t *)s, std::strlen(s)) : 0; }
+    size_t write(const char *s, size_t n) { return write((const uint8_t *)s, n); }
+    virtual void flush() {}
+    virtual int availableForWrite() { return 64; }
+    size_t print(const char *s) { return write(s); }
+    size_t print(const String &s) { return write(s.c_str()); }
+    size_t print(const __FlashStringHelper *s) { return write(reinterpret_cast<const char *>(s)); }
+    size_t print(char c) { return write((uint8_t)c); }
+    size_t print(unsigned char v, int base = DEC) { return write(tf_number(v, base).c_str()); }
+    size_t print(int v, int base = DEC) { return write(tf_signed(v, base).c_str()); }
+    size_t print(unsigned int v, int base = DEC) { return write(tf_number(v, base).c_str()); }
+    size_t print(long v, int base = DEC) { return write(tf_signed(v, base).c_str()); }
+    size_t print(unsigned long v, int base = DEC) { return write(tf_number(v, base).c_str()); }
+    size_t print(long long v, int base = DEC) { return write(tf_signed(v, base).c_str()); }
+    size_t print(unsigned long long v, int base = DEC) { return write(tf_number(v, base).c_str()); }
+    size_t print(double v, int digits = 2) { return write(tf_float(v, digits).c_str()); }
+    size_t print(bool v) { return write(v ? "1" : "0"); }
+    size_t println() { return write("\r\n"); }
+    template <class T> size_t println(const T &v) { size_t n = print(v); return n + println(); }
+    template <class T> size_t println(const T &v, int format) { size_t n = print(v, format); return n + println(); }
+    size_t printf(const char *format, ...) __attribute__((format(printf, 2, 3))) {
+        char small[256];
+        va_list args;
+        va_start(args, format);
+        int n = std::vsnprintf(small, sizeof small, format, args);
+        va_end(args);
+        if (n < 0) return 0;
+        if ((size_t)n < sizeof small) return write((const uint8_t *)small, (size_t)n);
+        std::vector<char> big((size_t)n + 1);
+        va_start(args, format);
+        std::vsnprintf(big.data(), big.size(), format, args);
+        va_end(args);
+        return write((const uint8_t *)big.data(), (size_t)n);
+    }
+};
+
+class Stream : public Print {
+public:
+    virtual int available() = 0;
+    virtual int read() = 0;
+    virtual int peek() = 0;
+    void setTimeout(unsigned long ms) { timeout_ = ms; }
+    unsigned long getTimeout() const { return timeout_; }
+    size_t readBytes(char *buf, size_t n) { size_t k = 0; while (k < n && available()) buf[k++] = (char)read(); return k; }
+    size_t readBytes(uint8_t *buf, size_t n) { return readBytes((char *)buf, n); }
+    size_t readBytesUntil(char end, char *buf, size_t n) {
+        size_t k = 0;
+        while (k < n && available()) { int c = read(); if (c == end) break; buf[k++] = (char)c; }
+        return k;
+    }
+    String readString() { std::string s; while (available()) s += (char)read(); return String(s); }
+    String readStringUntil(char end) { std::string s; while (available()) { int c = read(); if (c == end) break; s += (char)c; } return String(s); }
+    bool find(const char *target) {
+        size_t len = std::strlen(target), hit = 0;
+        while (available()) { if (read() == target[hit]) { if (++hit == len) return true; } else hit = 0; }
+        return false;
+    }
+    long parseInt() {
+        while (available() && !(std::isdigit(peek()) || peek() == '-')) read();
+        bool negative = false;
+        long v = 0;
+        if (available() && peek() == '-') { negative = true; read(); }
+        while (available() && std::isdigit(peek())) v = v * 10 + (read() - '0');
+        return negative ? -v : v;
+    }
+    float parseFloat() {
+        while (available() && !(std::isdigit(peek()) || peek() == '-' || peek() == '.')) read();
+        std::string s;
+        while (available() && (std::isdigit(peek()) || peek() == '-' || peek() == '.')) s += (char)read();
+        return std::strtof(s.c_str(), nullptr);
+    }
+
+private:
+    unsigned long timeout_ = 1000;
+};
+
+/* An in-memory byte channel: what the module sends goes to `output`, what a test queues in `input` is received. */
+class HardwareSerial : public Stream {
+public:
+    std::string output, input;
+    unsigned long baud = 0;
+    void begin(unsigned long b) { baud = b; }
+    template <class... A> void begin(unsigned long b, A...) { baud = b; }
+    void end() {}
+    int available() override { return (int)input.size(); }
+    int read() override { if (input.empty()) return -1; int c = (unsigned char)input[0]; input.erase(0, 1); return c; }
+    int peek() override { return input.empty() ? -1 : (unsigned char)input[0]; }
+    using Print::write;
+    size_t write(uint8_t c) override { output.push_back((char)c); return 1; }
+    size_t write(const uint8_t *b, size_t n) override { output.append((const char *)b, n); return n; }
+    void setDebugOutput(bool) {}
+    operator bool() const { return true; }
+};
+extern HardwareSerial Serial;
+extern HardwareSerial Serial1;
+extern HardwareSerial Serial2;
+
+class TwoWire : public Stream {
+public:
+    std::vector<uint8_t> sent, incoming;
+    uint8_t address = 0;
+    uint8_t transmissionResult = 0; /* 0 = success; set 2 to simulate a missing device */
+    template <class... A> bool begin(A...) { return true; }
+    bool end() { return true; }
+    void setClock(uint32_t) {}
+    void beginTransmission(uint8_t a) { address = a; }
+    void beginTransmission(int a) { address = (uint8_t)a; }
+    uint8_t endTransmission(bool = true) { return transmissionResult; }
+    size_t requestFrom(uint8_t a, size_t n, bool = true) { address = a; return std::min(n, incoming.size()); }
+    size_t requestFrom(int a, int n) { return requestFrom((uint8_t)a, (size_t)n); }
+    size_t requestFrom(int a, int n, int) { return requestFrom((uint8_t)a, (size_t)n); }
+    using Print::write;
+    size_t write(uint8_t c) override { sent.push_back(c); return 1; }
+    size_t write(const uint8_t *b, size_t n) override { sent.insert(sent.end(), b, b + n); return n; }
+    int available() override { return (int)incoming.size(); }
+    int read() override { if (incoming.empty()) return -1; int c = incoming.front(); incoming.erase(incoming.begin()); return c; }
+    int peek() override { return incoming.empty() ? -1 : incoming.front(); }
+};
+extern TwoWire Wire;
+extern TwoWire Wire1;
+
+#define SPI_MODE0 0
+#define SPI_MODE1 1
+#define SPI_MODE2 2
+#define SPI_MODE3 3
+#define MSBFIRST 1
+#define LSBFIRST 0
+struct SPISettings {
+    uint32_t clock = 1000000; uint8_t order = MSBFIRST; uint8_t mode = SPI_MODE0;
+    SPISettings() = default;
+    SPISettings(uint32_t c, uint8_t o, uint8_t m) : clock(c), order(o), mode(m) {}
+};
+class SPIClass {
+public:
+    std::vector<uint8_t> sent, incoming;
+    template <class... A> void begin(A...) {}
+    void end() {}
+    void beginTransaction(SPISettings) {}
+    void endTransaction() {}
+    void setFrequency(uint32_t) {}
+    void setDataMode(uint8_t) {}
+    void setBitOrder(uint8_t) {}
+    uint8_t transfer(uint8_t c) { sent.push_back(c); if (incoming.empty()) return 0; uint8_t r = incoming.front(); incoming.erase(incoming.begin()); return r; }
+    void transfer(void *buf, size_t n) { uint8_t *b = (uint8_t *)buf; for (size_t i = 0; i < n; i++) b[i] = transfer(b[i]); }
+    uint16_t transfer16(uint16_t v) { uint16_t hi = transfer((uint8_t)(v >> 8)); return (uint16_t)((hi << 8) | transfer((uint8_t)v)); }
+};
+extern SPIClass SPI;
+
+class IPAddress {
+public:
+    IPAddress() {}
+    IPAddress(uint8_t a, uint8_t b, uint8_t c, uint8_t d) : b_{a, b, c, d} {}
+    IPAddress(uint32_t v) { std::memcpy(b_, &v, 4); }
+    uint8_t operator[](int i) const { return b_[i & 3]; }
+    uint8_t &operator[](int i) { return b_[i & 3]; }
+    operator uint32_t() const { uint32_t v; std::memcpy(&v, b_, 4); return v; }
+    bool operator==(const IPAddress &o) const { return std::memcmp(b_, o.b_, 4) == 0; }
+    String toString() const { char s[16]; std::snprintf(s, sizeof s, "%u.%u.%u.%u", b_[0], b_[1], b_[2], b_[3]); return String(s); }
+    bool fromString(const char *s) { unsigned a, b, c, d; if (std::sscanf(s, "%u.%u.%u.%u", &a, &b, &c, &d) != 4) return false; *this = IPAddress(a, b, c, d); return true; }
+
+private:
+    uint8_t b_[4] = {0, 0, 0, 0};
+};
+
+class Client : public Stream {
+public:
+    std::string sent, received;
+    bool open = false;
+    int connectResult = 1;
+    virtual int connect(IPAddress, uint16_t) { open = connectResult > 0; return connectResult; }
+    virtual int connect(const char *, uint16_t) { open = connectResult > 0; return connectResult; }
+    using Print::write;
+    size_t write(uint8_t c) override { sent.push_back((char)c); return 1; }
+    size_t write(const uint8_t *b, size_t n) override { sent.append((const char *)b, n); return n; }
+    int available() override { return (int)received.size(); }
+    int read() override { if (received.empty()) return -1; int c = (unsigned char)received[0]; received.erase(0, 1); return c; }
+    int read(uint8_t *buf, size_t n) { return (int)readBytes(buf, n); }
+    int peek() override { return received.empty() ? -1 : (unsigned char)received[0]; }
+    virtual void stop() { open = false; }
+    virtual uint8_t connected() { return open; }
+    operator bool() { return open; }
+};
+class WiFiClient : public Client {};
+class WiFiServer {
+public:
+    explicit WiFiServer(uint16_t p = 80) : port(p) {}
+    uint16_t port;
+    WiFiClient pending;
+    void begin(uint16_t p = 0) { if (p) port = p; }
+    void setNoDelay(bool) {}
+    WiFiClient available() { WiFiClient c = pending; pending = WiFiClient(); return c; }
+    WiFiClient accept() { return available(); }
+    void stop() {}
+    void end() {}
+};
+
+typedef enum { WL_IDLE_STATUS = 0, WL_NO_SSID_AVAIL = 1, WL_SCAN_COMPLETED = 2, WL_CONNECTED = 3, WL_CONNECT_FAILED = 4,
+               WL_CONNECTION_LOST = 5, WL_DISCONNECTED = 6, WL_NO_SHIELD = 255 } wl_status_t;
+typedef enum { WIFI_OFF = 0, WIFI_STA = 1, WIFI_AP = 2, WIFI_AP_STA = 3 } wifi_mode_t;
+class WiFiClass {
+public:
+    wl_status_t state = WL_DISCONNECTED;
+    int rssi = -60;
+    wifi_mode_t currentMode = WIFI_OFF;
+    String hostname = "esp32", ssid = "";
+    IPAddress ip = IPAddress(192, 168, 1, 50);
+    template <class... A> wl_status_t begin(const char *s = nullptr, A...) { if (s) ssid = s; return state; }
+    wl_status_t status() const { return state; }
+    bool isConnected() const { return state == WL_CONNECTED; }
+    bool disconnect(bool = false, bool = false) { state = WL_DISCONNECTED; return true; }
+    bool reconnect() { return true; }
+    bool mode(wifi_mode_t m) { currentMode = m; return true; }
+    bool mode(int m) { currentMode = (wifi_mode_t)m; return true; }
+    wifi_mode_t getMode() const { return currentMode; }
+    bool setHostname(const char *h) { hostname = h; return true; }
+    const char *getHostname() const { return hostname.c_str(); }
+    void setAutoReconnect(bool) {}
+    void setSleep(bool) {}
+    void persistent(bool) {}
+    IPAddress localIP() const { return ip; }
+    String SSID() const { return ssid; }
+    int8_t RSSI() const { return (int8_t)rssi; }
+    String macAddress() const { return String("24:0A:C4:00:00:01"); }
+    template <class... A> bool softAP(A...) { return true; }
+    IPAddress softAPIP() const { return IPAddress(192, 168, 4, 1); }
+};
+extern WiFiClass WiFi;
+
+class EEPROMClass {
+public:
+    uint8_t data[4096] = {};
+    size_t size = 4096;
+    bool begin(size_t n = 4096) { size = n > sizeof data ? sizeof data : n; return true; }
+    void end() {}
+    bool commit() { return true; }
+    uint8_t read(int a) const { return a >= 0 && (size_t)a < size ? data[a] : 0; }
+    void write(int a, uint8_t v) { if (a >= 0 && (size_t)a < size) data[a] = v; }
+    void update(int a, uint8_t v) { write(a, v); }
+    uint8_t &operator[](int a) { return data[(size_t)a % sizeof data]; }
+    size_t length() const { return size; }
+    template <class T> T &get(int a, T &v) const { if (a >= 0 && a + sizeof(T) <= size) std::memcpy(&v, data + a, sizeof(T)); return v; }
+    template <class T> const T &put(int a, const T &v) { if (a >= 0 && a + sizeof(T) <= size) std::memcpy(data + a, &v, sizeof(T)); return v; }
+};
+extern EEPROMClass EEPROM;
+
+/* ESP32 Preferences: one in-memory store shared by all instances, so values survive end()/begin() like flash does. */
+class Preferences {
+public:
+    static std::map<std::string, std::string> &store() { static std::map<std::string, std::string> s; return s; }
+    bool begin(const char *name, bool readOnly = false, const char * = nullptr) { ns_ = name ? name : ""; readOnly_ = readOnly; return true; }
+    void end() {}
+    bool clear() { auto &s = store(); for (auto it = s.begin(); it != s.end();) it = it->first.rfind(ns_ + "/", 0) == 0 ? s.erase(it) : std::next(it); return true; }
+    bool remove(const char *key) { return store().erase(k(key)) > 0; }
+    bool isKey(const char *key) const { return store().count(k(key)) > 0; }
+    size_t putString(const char *key, const String &v) { return put(key, v.c_str()); }
+    size_t putString(const char *key, const char *v) { return put(key, v ? v : ""); }
+    String getString(const char *key, const String &d = String()) const { auto it = store().find(k(key)); return it == store().end() ? d : String(it->second); }
+    size_t putBool(const char *key, bool v) { return put(key, v ? "1" : "0"); }
+    bool getBool(const char *key, bool d = false) const { return num(key, d) != 0; }
+    size_t putInt(const char *key, int32_t v) { return put(key, std::to_string(v)); }
+    int32_t getInt(const char *key, int32_t d = 0) const { return (int32_t)num(key, d); }
+    size_t putUInt(const char *key, uint32_t v) { return put(key, std::to_string(v)); }
+    uint32_t getUInt(const char *key, uint32_t d = 0) const { return (uint32_t)num(key, d); }
+    size_t putLong(const char *key, int32_t v) { return putInt(key, v); }
+    int32_t getLong(const char *key, int32_t d = 0) const { return getInt(key, d); }
+    size_t putULong(const char *key, uint32_t v) { return putUInt(key, v); }
+    uint32_t getULong(const char *key, uint32_t d = 0) const { return getUInt(key, d); }
+    size_t putUChar(const char *key, uint8_t v) { return putUInt(key, v); }
+    uint8_t getUChar(const char *key, uint8_t d = 0) const { return (uint8_t)num(key, d); }
+    size_t putShort(const char *key, int16_t v) { return putInt(key, v); }
+    int16_t getShort(const char *key, int16_t d = 0) const { return (int16_t)num(key, d); }
+    size_t putFloat(const char *key, float v) { return put(key, tf_float(v, 9)); }
+    float getFloat(const char *key, float d = 0) const { return (float)num(key, d); }
+    size_t putDouble(const char *key, double v) { return put(key, tf_float(v, 17)); }
+    double getDouble(const char *key, double d = 0) const { return (double)num(key, d); }
+    size_t freeEntries() const { return 500; }
+
+private:
+    std::string ns_;
+    bool readOnly_ = false;
+    std::string k(const char *key) const { return ns_ + "/" + (key ? key : ""); }
+    size_t put(const char *key, const std::string &v) { if (readOnly_) return 0; store()[k(key)] = v; return v.size() ? v.size() : 1; }
+    long double num(const char *key, long double d) const { auto it = store().find(k(key)); return it == store().end() ? d : std::strtold(it->second.c_str(), nullptr); }
+};
+
+class EspClass {
+public:
+    uint32_t freeHeap = 200000;
+    bool restarted = false;
+    uint32_t getFreeHeap() const { return freeHeap; }
+    uint32_t getHeapSize() const { return 320000; }
+    uint32_t getMinFreeHeap() const { return freeHeap; }
+    uint32_t getMaxAllocHeap() const { return freeHeap; }
+    uint32_t getCpuFreqMHz() const { return 240; }
+    uint64_t getEfuseMac() const { return 0x0100C40A24ull; }
+    uint32_t getChipId() const { return 0x00C40A24; }
+    const char *getSdkVersion() const { return "tracefold"; }
+    const char *getChipModel() const { return "ESP32"; }
+    uint32_t getFlashChipSize() const { return 4 * 1024 * 1024; }
+    void restart() { restarted = true; }
+};
+extern EspClass ESP;
+'''
+ARDUINO_CPP = ('#include "Arduino.h"\nHardwareSerial Serial, Serial1, Serial2;\nTwoWire Wire, Wire1;\nSPIClass SPI;\n'
+               'WiFiClass WiFi;\nEEPROMClass EEPROM;\nEspClass ESP;\n'
+               'long map(long x, long a, long b, long c, long d) { return b == a ? c : (x - a) * (d - c) / (b - a) + c; }\n'
+               '/* Repeatable random numbers, so test results do not change between runs. */\n'
+               'static unsigned long tf_seed = 1;\nstatic long tf_next(void) { tf_seed = tf_seed * 1103515245ul + 12345ul; return (long)((tf_seed >> 16) & 0x7fff); }\n'
+               'long random(long howbig) { return howbig > 0 ? tf_next() % howbig : 0; }\n'
+               'long random(long howsmall, long howbig) { return howsmall >= howbig ? howsmall : howsmall + random(howbig - howsmall); }\n')
+
+
+def write_shims(job):
+    if SHIM.exists():
+        shutil.rmtree(SHIM)
+    (SHIM / 'family').mkdir(parents=True)
+    (SHIM / 'tracefold_host.h').write_text(HOST_H)
+    (WORK / 'support').mkdir(parents=True, exist_ok=True)
+    (WORK / 'support' / 'tf_host.c').write_text(HOST_C)
+    family = job.get('family', 'generic')
+    if family == 'cortex-m':
+        for name in ('cmsis_compiler.h', 'cmsis_gcc.h', 'cmsis_armcc.h', 'cmsis_armclang.h', 'cmsis_armclang_ltm.h', 'cmsis_iccarm.h'):
+            (SHIM / 'family' / name).write_text(CMSIS_COMPILER)
+        (WORK / 'support' / 'tf_cpu.c').write_text('#include "' + str(SHIM / 'family' / 'cmsis_compiler.h') + '"\ntf_cpu_t tf_cpu;\n')
+    if family == 'avr':
+        for name, content in AVR_FILES.items():
+            target = SHIM / 'family' / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+        (WORK / 'support' / 'tf_avr.c').write_text(AVR_C)
+    if family == 'arduino':
+        (SHIM / 'family' / 'Arduino.h').write_text(ARDUINO_H)
+        (SHIM / 'family' / 'tf_arduino_core.h').write_text(ARDUINO_CORE_H)
+        # Core headers a sketch may include by name; all of them are provided by the Arduino.h stand-in.
+        for name in ('WProgram.h', 'WString.h', 'Print.h', 'Stream.h', 'HardwareSerial.h', 'Wire.h', 'SPI.h', 'WiFi.h', 'WiFiClient.h',
+                     'WiFiServer.h', 'IPAddress.h', 'Client.h', 'EEPROM.h', 'Preferences.h', 'Esp.h', 'pgmspace.h', 'avr/pgmspace.h',
+                     'esp32-hal.h', 'esp32-hal-gpio.h'):
+            (SHIM / 'family' / name).parent.mkdir(parents=True, exist_ok=True)
+            (SHIM / 'family' / name).write_text('#pragma once\n#include "Arduino.h"\n')
+        (WORK / 'support' / 'tf_arduino.cpp').write_text(ARDUINO_CPP)
+    if family == 'cortex-m':
+        shadow_cmsis(job)
+    for rel, content in (job.get('shim_files') or {}).items():
+        target = SHIM / 'project' / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+
+
+CMSIS_NAMES = ('cmsis_compiler.h', 'cmsis_gcc.h', 'cmsis_armcc.h', 'cmsis_armclang.h', 'cmsis_armclang_ltm.h', 'cmsis_iccarm.h')
+
+
+def shadow_cmsis(job):
+    """A header like core_cm4.h includes "cmsis_compiler.h" from its own folder, ahead of any -I path. Such folders are
+    mirrored with links, and only the compiler-specific CMSIS files are replaced by the host versions."""
+    root = Path(job['root'])
+    shadows = {}
+    for index, rel in enumerate(job.get('include_dirs', []) + job.get('vendor_include_dirs', [])):
+        folder = root / rel
+        if not folder.is_dir() or not any((folder / name).is_file() for name in CMSIS_NAMES):
+            continue
+        mirror = WORK / 'shadow' / str(index)
+        mirror.mkdir(parents=True, exist_ok=True)
+        for item in folder.iterdir():
+            if item.name in CMSIS_NAMES:
+                (mirror / item.name).write_text(CMSIS_COMPILER)
+            elif not (mirror / item.name).exists():
+                (mirror / item.name).symlink_to(item)
+        shadows[rel] = str(mirror)
+    job['_shadow'] = shadows
+
+
+def include_flags(job, module_dir=None):
+    root = Path(job['root'])
+    flags = ['-I' + str(SHIM / 'family'), '-I' + str(SHIM / 'project'), '-I' + str(SHIM)]
+    if module_dir:
+        flags.append('-iquote' + str(module_dir))
+    shadow = job.get('_shadow', {})
+    flags += ['-I' + shadow.get(d, str(root / d)) for d in job.get('include_dirs', [])]
+    flags += ['-I' + shadow.get(d, str(root / d)) for d in job.get('vendor_include_dirs', [])]
+    flags += ['-isystem' + d for d in job.get('system_include_dirs', [])]
+    if job.get('family') == 'avr':
+        # Only <avr/...> and <util/...> come from the AVR C library; the standard headers stay the host's.
+        flags.append('-idirafter/usr/lib/avr/include')
+    flags += ['-D' + d for d in job.get('defines', [])]
+    flags += ['-include', str(SHIM / 'tracefold_host.h')]
+    return flags
+
+
+def is_cxx(path):
+    return str(path).lower().endswith(CXX_EXT)
+
+
+def compiler(path, job):
+    if is_cxx(path):
+        return ['g++', '-std=' + job.get('cxx_std', 'gnu++17'), '-x', 'c++']
+    return ['gcc', '-std=' + job.get('c_std', 'gnu11')]
+
+
+SAN_FLAGS = ['-fsanitize=address,undefined', '-fno-sanitize=alignment', '-fno-sanitize-recover=address']
+# Position-dependent binaries: with PIE, GCC 12's memory checker can loop forever on newer kernels' address randomization.
+BASE_FLAGS = ['-g', '-O0', '-w', '-fno-omit-frame-pointer', '-fno-common', '-fno-pie']
+
+
+def tail(text, n=4000):
+    return text if len(text) <= n else '…' + text[-n:]
+
+
+# ---------------------------------------------------------------- prototypes and fakes
+
+def split_params(params):
+    out, depth, cur = [], 0, ''
+    for ch in params:
+        if ch in '([':
+            depth += 1
+        elif ch in ')]':
+            depth -= 1
+        if ch == ',' and depth == 0:
+            out.append(cur.strip())
+            cur = ''
+        else:
+            cur += ch
+    if cur.strip():
+        out.append(cur.strip())
+    return out
+
+
+def prototypes(source, job, module_dir):
+    """Every function prototype visible in a C translation unit, via gcc -aux-info."""
+    aux = WORK / 'aux.txt'
+    if aux.exists():
+        aux.unlink()
+    sh(['gcc', '-std=' + job.get('c_std', 'gnu11'), *BASE_FLAGS, *include_flags(job, module_dir), '-aux-info', str(aux), '-fsyntax-only', str(source)])
+    found = {}
+    if not aux.exists():
+        return found
+    for line in aux.read_text(errors='replace').splitlines():
+        line = re.sub(r'/\*.*?\*/', '', line).strip().rstrip(';').strip()
+        if not line or '(' not in line or line.startswith('static'):
+            continue
+        line = re.sub(r'^extern\s+', '', line)
+        match = re.match(r'^(.*?)\b([A-Za-z_]\w*)\s*\((.*)\)\s*$', line)
+        if not match:
+            continue
+        ret, name, params = match.group(1).strip(), match.group(2), match.group(3).strip()
+        ret = re.sub(r'\b(inline|__inline__|__inline|extern)\b', '', ret).strip()
+        if not ret:
+            continue
+        found[name] = {'ret': ret, 'params': [] if params in ('', 'void') else split_params(params)}
+    return found
+
+
+def extern_variables(source, job, module_dir, names):
+    code, text, _ = sh(['gcc', '-std=' + job.get('c_std', 'gnu11'), '-E', '-P', *include_flags(job, module_dir), str(source)]) if not is_cxx(source) else \
+        sh(['g++', '-std=' + job.get('cxx_std', 'gnu++17'), '-x', 'c++', '-E', '-P', *include_flags(job, module_dir), str(source)])
+    result = {}
+    for name in names:
+        match = re.search(r'(?:^|[;}\n])\s*extern\s+([^;{}()]*?)\b' + re.escape(name) + r'\s*(\[[^\]]*\])?\s*;', text)
+        if match:
+            result[name] = (match.group(1).strip(), match.group(2) or '')
+    return result
+
+
+TYPE_WORDS = {'int', 'char', 'long', 'short', 'unsigned', 'signed', 'float', 'double', 'void', 'bool', '_Bool', 'const', 'volatile',
+              'struct', 'union', 'enum', 'restrict', '__restrict'}
+
+
+def drop_name(param):
+    """'const uint8_t *data' -> 'const uint8_t *'; arrays become pointers; type-only parameters stay."""
+    param = re.sub(r'\s+', ' ', param.strip())
+    if param in ('', 'void', '...') or '(' in param:
+        return param
+    match = re.match(r'^(.*?[\s\*&])([A-Za-z_]\w*)\s*((?:\[[^\]]*\])*)$', param)
+    if match and match.group(2) not in TYPE_WORDS and re.search(r'[A-Za-z_]', match.group(1)):
+        head = match.group(1).strip()
+        if head.split()[-1] in ('struct', 'union', 'enum'):
+            return param
+        return head + (' *' if match.group(3) else '')
+    return param
+
+
+def declared_prototypes(source, job, module_dir, names=None):
+    """Function declarations with C linkage, read from the preprocessed source (C or C++)."""
+    cmd = (['g++', '-std=' + job.get('cxx_std', 'gnu++17'), '-x', 'c++'] if is_cxx(source) else ['gcc', '-std=' + job.get('c_std', 'gnu11')])
+    code, text, _ = sh([*cmd, '-E', '-P', '-w', *include_flags(job, module_dir), str(source)], timeout=120)
+    text = re.sub(r'__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\)', '', text)
+    found = {}
+    pattern = re.compile(r'(?:^|[;{}])\s*(?:extern\s+(?:"C"\s+)?)?([A-Za-z_][\w\s\*&:<>,]*?[\s\*&])([A-Za-z_]\w*)\s*\(((?:[^()]|\([^()]*\))*)\)\s*(?:noexcept\s*)?;', re.M)
+    for match in pattern.finditer(text):
+        ret, name, params = match.group(1).strip(), match.group(2), match.group(3).strip()
+        if names is not None and name not in names:
+            continue
+        ret = re.sub(r'\b(static|inline|extern|virtual|explicit|constexpr)\b', '', ret).strip()
+        if not ret or '::' in name or ret.split()[0] in ('return', 'else', 'typedef', 'case', 'goto', 'new', 'delete'):
+            continue
+        parts = [] if params in ('', 'void') else [drop_name(p) for p in split_params(params)]
+        found.setdefault(name, {'ret': ret, 'params': parts})
+    return found
+
+
+def fake_declarations(symbols, protos):
+    """FFF fake for each function; typedefs where a parameter is itself a function pointer."""
+    typedefs, decls, defs, unresolved = [], [], [], []
+    for name in symbols:
+        proto = protos.get(name)
+        if not proto:
+            unresolved.append(name)
+            continue
+        params, vararg = [], False
+        for index, param in enumerate(proto['params']):
+            if param == '...':
+                vararg = True
+                continue
+            if '(*' in param or '(^' in param:
+                alias = f'tf_{name}_arg{index}_t'
+                typedefs.append('typedef ' + re.sub(r'\(\s*\*\s*\w*\s*\)', f'(*{alias})', param, count=1) + ';')
+                param = alias
+            param = re.sub(r'\[\s*\w*\s*\]$', '*', param)
+            params.append(param)
+        if len(params) > 18:
+            unresolved.append(name)
+            continue
+        ret = proto['ret']
+        args = (', ' + ', '.join(params)) if params else ''
+        if vararg:
+            params_v = params + ['...']
+            args = ', ' + ', '.join(params_v)
+            kind = 'VOID_FUNC_VARARG' if ret == 'void' else 'VALUE_FUNC_VARARG'
+        else:
+            kind = 'VOID_FUNC' if ret == 'void' else 'VALUE_FUNC'
+        head = name if ret == 'void' else ret + ', ' + name
+        decls.append(f'DECLARE_FAKE_{kind}({head}{args});')
+        defs.append(f'DEFINE_FAKE_{kind}({head}{args});')
+    return typedefs, decls, defs, unresolved
+
+
+CXX_FAKES_H = r'''/* Tracefold fakes for C++ methods and functions the module uses from other files.
+ * Every call is recorded. In a test:
+ *   tf::calls("Pin::write")             number of calls (short name, or the full signature for one overload)
+ *   tf::arg<bool>("Pin::write", 0)      argument 0 of the last call (tf::arg<T>(name, index, call_number) for an earlier one)
+ *   tf::returns("Pin::read", 21)        what the fake returns from now on (for a reference result, pass a pointer)
+ *   tf::reset()                         forget calls and results (tf_reset_fakes() does this too)
+ * Fakes return zero or an empty value until told otherwise. */
+#pragma once
+#include <any>
+#include <map>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace tf {
+struct Call {
+    std::string fn;
+    std::vector<std::any> args;
+    std::vector<long double> nums;
+};
+struct Result {
+    std::any value;
+    bool numeric = false;
+    long double num = 0;
+};
+inline std::vector<Call>& history() { static std::vector<Call> h; return h; }
+inline std::map<std::string, Result>& results() { static std::map<std::string, Result> r; return r; }
+inline std::string short_name(const std::string& s) { auto p = s.find('('); return p == std::string::npos ? s : s.substr(0, p); }
+inline bool matches(const std::string& full, const std::string& name) { return full == name || short_name(full) == name; }
+
+template <class T> long double number(const T& v) {
+    using D = std::decay_t<T>;
+    if constexpr (std::is_arithmetic_v<D> || std::is_enum_v<D>) return static_cast<long double>(v);
+    else return 0;
+}
+template <class T> std::any keep(const T& v) {
+    using D = std::decay_t<T>;
+    if constexpr (std::is_copy_constructible_v<D> && !std::is_array_v<T>) return std::any(D(v));
+    else return std::any();
+}
+template <class... A> void record(const char* fn, const A&... a) { history().push_back(Call{fn, {keep(a)...}, {number(a)...}}); }
+inline void reset() { history().clear(); results().clear(); }
+
+inline int calls(const std::string& name) {
+    int n = 0;
+    for (auto& c : history()) n += matches(c.fn, name);
+    return n;
+}
+inline const Call* find_call(const std::string& name, int call) {
+    const Call* hit = nullptr;
+    int k = 0;
+    for (auto& c : history())
+        if (matches(c.fn, name)) { if (call < 0 || k == call) hit = &c; k++; }
+    return hit;
+}
+template <class T> T arg(const std::string& name, size_t index, int call = -1) {
+    const Call* c = find_call(name, call);
+    if (!c || index >= c->args.size()) return T{};
+    if constexpr (std::is_arithmetic_v<T> || std::is_enum_v<T>) return static_cast<T>(c->nums[index]);
+    else if (auto p = std::any_cast<T>(&c->args[index])) return *p;
+    return T{};
+}
+template <class T> void returns(const std::string& name, T value) {
+    Result r;
+    r.value = std::any(value);
+    if constexpr (std::is_arithmetic_v<T> || std::is_enum_v<T>) { r.numeric = true; r.num = static_cast<long double>(value); }
+    results()[name] = r;
+}
+inline const Result* find_result(const std::string& full) {
+    auto& r = results();
+    auto it = r.find(full);
+    if (it == r.end()) it = r.find(short_name(full));
+    return it == r.end() ? nullptr : &it->second;
+}
+template <class B> B& blank() {
+    alignas(B) static unsigned char storage[sizeof(B)] = {};
+    return *reinterpret_cast<B*>(storage);
+}
+template <class R> R result(const std::string& full) {
+    if constexpr (std::is_void_v<R>) {
+        return;
+    } else {
+        const Result* r = find_result(full);
+        if constexpr (std::is_reference_v<R>) {
+            using B = std::remove_reference_t<R>;
+            if (r) if (auto p = std::any_cast<B*>(&r->value)) return **p;
+            return blank<B>();
+        } else {
+            using D = std::remove_cv_t<R>;
+            if (r) {
+                if (auto p = std::any_cast<D>(&r->value)) return *p;
+                if constexpr (std::is_arithmetic_v<D> || std::is_enum_v<D>) if (r->numeric) return static_cast<D>(r->num);
+                if constexpr (std::is_constructible_v<D, const char*>) if (auto p = std::any_cast<const char*>(&r->value)) return D(*p);
+            }
+            if constexpr (std::is_default_constructible_v<D>) return D{};
+            else return blank<D>();
+        }
+    }
+}
+}  // namespace tf
+'''
+CXX_FAKE_LINE = re.compile(r'tf_cxx_fakes\.cpp:(\d+):\d+:')
+
+
+def split_signature(signature):
+    """'Pin::write(bool) const' -> ('Pin', 'write', ['bool'], 'const'). None for what cannot be faked this way."""
+    s = re.sub(r'\[abi:[^\]]*\]', '', signature).strip()
+    quals = []
+    while True:
+        for q in (' const', ' volatile', ' &&', ' &'):
+            if s.endswith(q):
+                quals.insert(0, q.strip())
+                s = s[:-len(q)]
+                break
+        else:
+            break
+    if not s.endswith(')') or s.startswith(('std::', '__gnu', '{lambda', 'vtable', 'typeinfo')) or '{lambda' in s:
+        return None
+    depth, i = 0, len(s) - 1
+    for i in range(len(s) - 1, -1, -1):
+        depth += {')': 1, '(': -1}.get(s[i], 0)
+        if depth == 0:
+            break
+    name, params = s[:i], s[i + 1:-1]
+    parts, depth, current = [], 0, ''
+    for ch in params:
+        depth += {'(': 1, '<': 1, '[': 1, ')': -1, '>': -1, ']': -1}.get(ch, 0)
+        if ch == ',' and depth == 0:
+            parts.append(current.strip())
+            current = ''
+        else:
+            current += ch
+    if current.strip():
+        parts.append(current.strip())
+    if parts == ['void']:
+        parts = []
+    if any('...' in p for p in parts):
+        return None
+    head_end = name.find('operator')
+    head = name if head_end < 0 else name[:head_end]
+    cut, depth = -1, 0
+    for j, ch in enumerate(head):
+        depth += {'<': 1, '>': -1}.get(ch, 0)
+        if depth == 0 and head[j:j + 2] == '::':
+            cut = j
+    scope, member = (name[:cut], name[cut + 2:]) if cut >= 0 else ('', name)
+    if '<' in member and not member.startswith('operator'):
+        return None
+    return scope, member, parts, ' '.join(quals)
+
+
+def cxx_fake(signature, form):
+    """One line of C++ that defines a recording fake for signature; form is 'member' or 'free'."""
+    split = split_signature(signature)
+    if not split:
+        return None
+    scope, member, params, quals = split
+    if '<' in scope:
+        return None
+    label = re.sub(r'\[abi:[^\]]*\]', '', signature).replace('\\', '\\\\').replace('"', '\\"')
+    args = ', '.join(f'tf_id<{p}> a{i}' for i, p in enumerate(params))
+    record = f'tf::record("{label}"' + ''.join(f', a{i}' for i in range(len(params))) + ');'
+    declvals = ', '.join(f'std::declval<{p}>()' for p in params)
+    owner = re.sub(r'<.*>$', '', scope).split('::')[-1] if scope else ''
+    full = f'{scope}::{member}' if scope else member
+    if member == owner or member.startswith('~'):
+        return f'{full}({args}) {{ {record} }}' if form == 'member' else None
+    if form == 'member':
+        if not scope:
+            return None
+        cv = 'const ' if 'const' in quals.split() else ''
+        ref = '&&' if '&&' in quals.split() else '&'
+        call = f'std::declval<{cv}{scope}{ref}>().{member}({declvals})'
+    else:
+        call = f'{full if scope else "::" + member}({declvals})'
+    return f'auto {full}({args}) {quals} -> decltype({call}) {{ {record} return tf::result<decltype({call})>("{label}"); }}'
+
+
+def module_includes(source):
+    lines = []
+    for line in Path(source).read_text(errors='replace').splitlines():
+        stripped = line.strip()
+        if re.match(r'#\s*include\s*[<"][^>"]+\.(h|hpp|hh)[>"]', stripped):
+            lines.append(stripped)
+    return lines
+
+
+# ---------------------------------------------------------------- one unit
+
+class Unit:
+    def __init__(self, job, spec, index, variant):
+        self.job, self.spec = job, spec
+        self.root = Path(job['root'])
+        self.module = spec['module']
+        self.dir = WORK / f'u{index}' / variant
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.variant = variant
+        mutation = job.get('mutation')
+        if mutation and mutation.get('path') == self.module:
+            mutated = self.dir / 'mutated' / Path(self.module).name
+            mutated.parent.mkdir(parents=True, exist_ok=True)
+            mutated.write_text(mutation['content'])
+            self.source = mutated
+        else:
+            self.source = self.root / self.module
+        self.module_dir = (self.root / self.module).parent
+        if self.source.suffix == '.ino':
+            converted = self.dir / (self.source.stem + '.cpp')
+            converted.write_text('#include <Arduino.h>\n' + self.source.read_text(errors='replace'))
+            self.source = converted
+        self.cxx = is_cxx(self.source) or any(is_cxx(t['path']) for t in spec.get('tests', []))
+        self.flags = BASE_FLAGS + (SAN_FLAGS if variant == 'checked' else []) + (['--coverage'] if job.get('coverage', True) else [])
+        self.log = []
+        self.companion_objects = []
+        self.cxx_objects = []
+        self.cxx_methods = []
+
+    def compile(self, source, output, extra=()):
+        if source == self.source and re.search(r'\bint\s+main\s*\(', Path(source).read_text(errors='replace')):
+            # The test program has its own main(); the firmware's becomes tf_app_main().
+            extra = list(extra) + ['-Dmain=tf_app_main']
+        args = compiler(source, self.job) + self.flags + include_flags(self.job, self.module_dir) + list(extra) + ['-c', str(source), '-o', str(output)]
+        code, out, _ = sh(args, timeout=180)
+        if out.strip():
+            self.log.append(f'$ compile {Path(str(source)).name}\n' + out)
+        return code == 0, out
+
+    def link(self, objects, output):
+        linker = 'g++' if self.cxx else 'gcc'
+        libs = ['-lgtest', '-lgmock', '-pthread'] if self.uses_gtest else []
+        code, out, _ = sh([linker, *self.flags, '-no-pie', '-o', str(output), *map(str, objects), *libs, '-lm'], timeout=180)
+        return code == 0, out
+
+    @property
+    def uses_gtest(self):
+        return any(GTEST.search(t['content']) for t in self.spec.get('tests', []))
+
+    def support_objects(self):
+        objects = []
+        for name in sorted(os.listdir(WORK / 'support')):
+            src = WORK / 'support' / name
+            obj = self.dir / (name + '.o')
+            ok, out = self.compile(src, obj)
+            if not ok:
+                raise BuildError('Tracefold support code did not compile:\n' + tail(out))
+            objects.append(obj)
+        return objects
+
+    def externals(self, module_obj, support):
+        """Symbols the module needs from outside itself (other modules, drivers, the SDK)."""
+        stub = self.dir / 'tf_probe_main.c'
+        stub.write_text('int main(void){return 0;}\n')
+        obj = self.dir / 'tf_probe_main.o'
+        sh(['gcc', *self.flags, '-c', str(stub), '-o', str(obj)])
+        ok, out = self.link([module_obj, obj, *support], self.dir / 'probe')
+        names = sorted(set(UNDEFINED.findall(out)))
+        return [n for n in names if not n.startswith(LIBRARY_PREFIXES)], out
+
+    def make_fakes(self, externals):
+        if self.source.suffix in C_EXT:
+            protos = prototypes(self.source, self.job, self.module_dir)
+            missing = [n for n in externals if n not in protos]
+            if missing:
+                protos = {**declared_prototypes(self.source, self.job, self.module_dir, missing), **protos}
+        else:
+            protos = self.cxx_prototypes()
+        functions = [n for n in externals if n in protos]
+        others = [n for n in externals if n not in protos]
+        variables = extern_variables(self.source, self.job, self.module_dir, others)
+        real = self.data_companions(list(variables))
+        typedefs, decls, defs, unresolved = fake_declarations(functions, protos)
+        unresolved += [n for n in others if n not in variables]
+        includes = module_includes(self.root / self.module)
+        (self.dir / 'tf_cxx_fakes.h').write_text(CXX_FAKES_H)
+        methods = []
+        if self.source.suffix not in C_EXT:
+            methods = self.cxx_fakes([n for n in unresolved if '(' in n], includes)
+            self.cxx_methods = methods
+            if methods:
+                classes = {split_signature(m)[0] for m in methods if split_signature(m)}
+                unresolved = [n for n in unresolved if n not in methods and
+                              not (n.startswith(('vtable for ', 'typeinfo for ', 'typeinfo name for ')) and n.split(' for ', 1)[1] in classes)]
+        listed = ['/* C++ methods and functions from other files, faked: every call is recorded, results are zero until set.',
+                  '   Use tf::calls("Class::method"), tf::arg<T>("Class::method", index), tf::returns("Class::method", value).',
+                  *[f'     {m}' for m in methods], '*/'] if methods else []
+        header = ['/* Automatic fakes for everything this module calls outside itself. */', '#ifndef TF_FAKES_H', '#define TF_FAKES_H',
+                  '#include <stdint.h>', '#include <stddef.h>', *includes, '#include "fff.h"',
+                  '#ifdef __cplusplus', '#include "tf_cxx_fakes.h"', '#endif', *listed,
+                  '#ifdef __cplusplus', 'extern "C" {', '#endif', *typedefs, *decls]
+        for name, (vtype, suffix) in variables.items():
+            header.append(f'extern {vtype} {name}{suffix};' + (f'  /* real data, linked from {real[name]} */' if name in real else ''))
+        header += ['void tf_reset_fakes(void);', '#ifdef __cplusplus', '}', '#endif', '#endif', '']
+        (self.dir / 'tf_fakes.h').write_text('\n'.join(header))
+        body = ['#include "tf_fakes.h"', 'DEFINE_FFF_GLOBALS;', *defs]
+        for name, (vtype, suffix) in variables.items():
+            # Weak, so a test that defines the same variable itself (for example a HAL handle) still links.
+            if name not in real:
+                body.append(f'__attribute__((weak)) {vtype} {name}{suffix};')
+        body.append('void tf_reset_fakes(void) {')
+        body += [f'    RESET_FAKE({n});' for n in functions if n not in unresolved]
+        body += ['    FFF_RESET_HISTORY();'] + (['    tf::reset();'] if self.source.suffix not in C_EXT else []) + ['}', '']
+        fakes_source = self.dir / ('tf_fakes.cpp' if self.source.suffix not in C_EXT else 'tf_fakes.c')
+        fakes_source.write_text('\n'.join(body))
+        return {'functions': [{'name': n, 'returns': protos[n]['ret'], 'params': protos[n]['params']} for n in functions if n not in unresolved],
+                'variables': [{'name': n, 'type': v[0] + v[1], **({'linked_from': real[n]} if n in real else {})} for n, v in variables.items()],
+                'methods': methods, 'unresolved': unresolved, 'source': fakes_source}
+
+    def cxx_fakes(self, signatures, includes):
+        """Recording fakes for C++ methods and functions defined in other files. Each is tried as a member, then as a free or
+        static function; whatever the compiler still rejects is left out (and stays unresolved)."""
+        self.cxx_objects = []
+        forms = {s: 'member' for s in signatures if split_signature(s)}
+        source = self.dir / 'tf_cxx_fakes.cpp'
+        obj = self.dir / 'tf_cxx_fakes.o'
+        for _ in range(6):
+            lines = ['#include <utility>', *includes, '#include "tf_cxx_fakes.h"', 'template <class T> using tf_id = T;']
+            at = {}
+            for sig, form in forms.items():
+                code = cxx_fake(sig, form)
+                if code:
+                    at[len(lines) + 1] = sig
+                    lines.append(code)
+            if not at:
+                return []
+            source.write_text('\n'.join(lines) + '\n')
+            ok, out = self.compile(source, obj, ['-I' + str(self.dir)])
+            if ok:
+                self.cxx_objects = [obj]
+                return list(at.values())
+            bad = {at[int(n)] for n in CXX_FAKE_LINE.findall(out) if int(n) in at}
+            if not bad:
+                return []
+            for sig in bad:
+                if forms[sig] == 'member' and cxx_fake(sig, 'free'):
+                    forms[sig] = 'free'
+                else:
+                    del forms[sig]
+        return []
+
+    def data_companions(self, names):
+        """Project files that define data the module uses (fonts, lookup or calibration tables) and contain nothing that
+        runs or needs anything else. They are linked as they are, so tests see the real tables instead of zeros."""
+        if not names:
+            return {}
+        wanted = set(names)
+        definition = re.compile(r'^(?!\s*extern\b)[^#\n;{}()]*?\b(' + '|'.join(map(re.escape, sorted(wanted))) + r')\b\s*(?:\[[^\]]*\]\s*)*=', re.M)
+        found, checked = {}, 0
+        for path in sorted(self.root.rglob('*')):
+            if not wanted or checked > 3000:
+                break
+            if path.suffix not in ('.c', '.cpp', '.cc', '.cxx') or path == self.root / self.module or 'tracefold_tests' in path.parts:
+                continue
+            checked += 1
+            try:
+                text = path.read_text(errors='replace')
+            except OSError:
+                continue
+            if not definition.search(text):
+                continue
+            obj = self.dir / ('data_' + re.sub(r'\W', '_', str(path.relative_to(self.root))) + '.o')
+            ok, _ = self.compile(path, obj)
+            if not ok:
+                continue
+            _, defined, _ = sh(['nm', '-g', '--defined-only', str(obj)])
+            _, undefined, _ = sh(['nm', '-u', str(obj)])
+            symbols = [line.split()[-2:] for line in defined.splitlines() if len(line.split()) >= 2]
+            runs = [n for kind, n in symbols if kind in 'TW' and not n.startswith(('__', '_GLOBAL_', '_sub_'))]
+            needs = [n for n in (line.split()[-1] for line in undefined.splitlines() if line.strip())
+                     if not n.startswith(LIBRARY_PREFIXES) and not n.startswith(('__asan', '__ubsan', '__gcov', '__sanitizer', '_GLOBAL_'))]
+            provides = {n for _, n in symbols} & wanted
+            if runs or needs or not provides:
+                continue
+            self.companion_objects.append(obj)
+            for name in provides:
+                found[name] = str(path.relative_to(self.root))
+            wanted -= provides
+        return found
+
+    def cxx_prototypes(self):
+        """C-linkage prototypes for a C++ module, read from the declarations it can see."""
+        return declared_prototypes(self.source, self.job, self.module_dir)
+
+    def runner(self, names, cxx):
+        lines = ['#include "unity.h"', '#include <string.h>', '#include "tf_fakes.h"',
+                 '#ifdef __cplusplus', 'extern "C" {', '#endif',
+                 '__attribute__((weak)) void setUp(void) {}', '__attribute__((weak)) void tearDown(void) {}',
+                 'void tf_reset_registers(void);']
+        # Test functions have the linkage of their own file: C++ names in a C++ test, C names in a C test.
+        tests = [f'void {n}(void);' for n in names]
+        lines += ([] if cxx else tests) + ['#ifdef __cplusplus', '}', '#endif'] + (tests if cxx else [])
+        lines += ['int main(int argc, char **argv) {', '    UnityBegin("tests");']
+        for n in names:
+            lines.append(f'    if (argc < 2 || strcmp(argv[1], "{n}") == 0) {{ tf_reset_fakes(); tf_reset_registers(); UnityDefaultTestRun({n}, "{n}", 0); }}')
+        lines += ['    return UnityEnd();', '}', '']
+        path = self.dir / ('tf_runner.cpp' if cxx else 'tf_runner.c')
+        path.write_text('\n'.join(lines))
+        return path
+
+    def build(self):
+        """Compile module, fakes and tests. Returns a report; never raises for project errors."""
+        support = self.support_objects()
+        module_obj = self.dir / 'module.o'
+        ok, out = self.compile(self.source, module_obj)
+        if not ok:
+            return {'ok': False, 'stage': 'module', 'log': tail(out, 8000), 'missing_headers': sorted(set(MISSING_HEADER.findall(out)))}
+        externals, _ = self.externals(module_obj, support)
+        fakes = self.make_fakes(externals)
+        fakes_obj = self.dir / 'tf_fakes.o'
+        ok, out = self.compile(fakes['source'], fakes_obj, ['-I' + str(FFF), '-I' + str(self.dir)])
+        if not ok:
+            return {'ok': False, 'stage': 'fakes', 'log': tail(out, 8000), 'fakes': fakes_public(fakes)}
+        result = {'ok': True, 'fakes': fakes_public(fakes), 'tests': [], 'binaries': {}}
+        for test in self.spec.get('tests', []):
+            path = self.dir / 'tests' / test['path']
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(test['content'])
+            extra = ['-I' + str(UNITY), '-I' + str(FFF), '-I' + str(self.dir), '-DUNITY_INCLUDE_DOUBLE']
+            test_obj = self.dir / (Path(test['path']).name + '.o')
+            ok, out = self.compile(path, test_obj, extra)
+            if not ok:
+                result['tests'].append({'path': test['path'], 'ok': False, 'stage': 'test', 'log': tail(clean_paths(out, self.dir), 8000)})
+                continue
+            gtest = bool(GTEST.search(test['content']))
+            objects = [module_obj, fakes_obj, test_obj, *self.companion_objects, *self.cxx_objects, *support]
+            if gtest:
+                names = ['.'.join(m) for m in GTEST.findall(test['content'])]
+            else:
+                names = TEST_FN.findall(test['content'])
+                runner = self.runner(names, is_cxx(test['path']))
+                runner_obj = self.dir / (runner.name + '.o')
+                unity_obj = self.dir / 'unity.o'
+                if not unity_obj.exists():
+                    self.compile(UNITY / 'unity.c', unity_obj, ['-I' + str(UNITY), '-DUNITY_INCLUDE_DOUBLE'])
+                self.compile(runner, runner_obj, ['-I' + str(UNITY), '-I' + str(FFF), '-I' + str(self.dir), '-DUNITY_INCLUDE_DOUBLE'])
+                objects += [runner_obj, unity_obj]
+                if gtest is False and is_cxx(test['path']):
+                    pass
+            if gtest:
+                main = self.dir / 'tf_gtest_main.cpp'
+                main.write_text('#include <gtest/gtest.h>\n#include "tf_fakes.h"\nextern "C" void tf_reset_registers(void);\n'
+                                'class TfReset : public ::testing::EmptyTestEventListener { void OnTestStart(const ::testing::TestInfo&) override '
+                                '{ tf_reset_fakes(); tf_reset_registers(); } };\nint main(int argc, char **argv) { ::testing::InitGoogleTest(&argc, argv); '
+                                '::testing::UnitTest::GetInstance()->listeners().Append(new TfReset); return RUN_ALL_TESTS(); }\n')
+                main_obj = self.dir / 'tf_gtest_main.o'
+                self.compile(main, main_obj, ['-I' + str(self.dir), '-I' + str(FFF)])
+                objects.append(main_obj)
+            binary = self.dir / ('t_' + re.sub(r'\W', '_', test['path']))
+            ok, out = self.link(objects, binary)
+            if not ok:
+                # Data the test itself uses (a font, a lookup table) may live in another project file: link it and retry.
+                before = len(self.companion_objects)
+                if self.data_companions(sorted(set(UNDEFINED.findall(out)))):
+                    objects = objects + self.companion_objects[before:]
+                    ok, out = self.link(objects, binary)
+            if not ok and self.source.suffix not in C_EXT:
+                # C++ methods only the test uses (for example the constructor of a class it passes in) get fakes too.
+                wanted = [n for n in sorted(set(UNDEFINED.findall(out))) if '(' in n and n not in self.cxx_methods]
+                if wanted:
+                    test_includes = [l for l in module_includes(path) if 'tf_fakes' not in l and 'unity' not in l]
+                    methods = self.cxx_fakes(self.cxx_methods + wanted, module_includes(self.root / self.module) + test_includes)
+                    if set(methods) > set(self.cxx_methods):
+                        self.cxx_methods = methods
+                        objects = [o for o in objects if o.name != 'tf_cxx_fakes.o'] + self.cxx_objects
+                        ok, out = self.link(objects, binary)
+            if not ok:
+                dup = sorted(set(MULTIPLE.findall(out)))
+                missing = sorted(set(UNDEFINED.findall(out)))
+                result['tests'].append({'path': test['path'], 'ok': False, 'stage': 'link', 'log': tail(clean_paths(out, self.dir), 8000),
+                                        'duplicate': dup, 'missing': missing})
+                continue
+            result['tests'].append({'path': test['path'], 'ok': True, 'names': names, 'gtest': gtest, 'binary': str(binary)})
+        return result
+
+
+class BuildError(Exception):
+    pass
+
+
+def fakes_public(fakes):
+    return {k: v for k, v in fakes.items() if k != 'source'}
+
+
+def clean_paths(text, unit_dir):
+    return text.replace(str(unit_dir / 'tests') + '/', '').replace(str(unit_dir) + '/', '')
+
+
+# ---------------------------------------------------------------- running
+
+MEMORY_KINDS = {
+    'stack-buffer-overflow': 'reads or writes past the end of a local array',
+    'heap-buffer-overflow': 'reads or writes past the end of allocated memory',
+    'global-buffer-overflow': 'reads or writes past the end of a global array or table',
+    'stack-buffer-underflow': 'reads or writes before the start of a local array',
+    'heap-use-after-free': 'uses memory after it was freed',
+    'double-free': 'frees the same memory twice',
+    'stack-use-after-return': 'uses a pointer to a local variable after its function returned',
+    'stack-use-after-scope': 'uses a local variable after its block ended',
+    'use-after-poison': 'uses memory that is no longer valid',
+    'SEGV': 'accesses an invalid address (for example a null pointer)',
+    'stack-overflow': 'uses more stack than available (endless recursion or a very large local array)',
+    'alloc-dealloc-mismatch': 'frees memory with the wrong function',
+    'bad-free': 'frees memory that was not allocated',
+}
+
+
+def summarize_sanitizer(output):
+    """A memory error in one plain sentence, with the code location that caused it."""
+    match = re.search(r'ERROR: AddressSanitizer: ([\w-]+)', output)
+    if not match:
+        return None
+    kind = match.group(1)
+    access = re.search(r'^(READ|WRITE) of size (\d+)', output, re.M)
+    where = None
+    for frame in re.finditer(r'#\d+ 0x[0-9a-f]+ in (\S+) (/\S+?):(\d+)', output):
+        function, path, line = frame.groups()
+        if '/opt/tracefold/' in path or '/tmp/tf/' in path and '/tests/' not in path:
+            continue
+        where = f'{function}() at {path.replace("/source/", "")}:{line}'
+        break
+    text = 'Memory error: the code ' + MEMORY_KINDS.get(kind, kind.replace('-', ' '))
+    if access:
+        text += f' ({access.group(1).lower()} of {access.group(2)} bytes)'
+    if where:
+        text += f', in {where}'
+    return text + '.'
+
+
+def run_test(binary, name, gtest, timeout):
+    env = dict(os.environ, ASAN_OPTIONS='detect_leaks=0:abort_on_error=0:allocator_may_return_null=1:print_summary=1',
+               UBSAN_OPTIONS='print_stacktrace=1', GCOV_PREFIX='', HOME='/tmp')
+    args = [binary, '--gtest_filter=' + name, '--gtest_color=no'] if gtest else [binary, name]
+    code, out, seconds = sh(args, timeout=timeout, env=env, cwd=str(Path(binary).parent))
+    result = judge(code, out, seconds, name, gtest, timeout)
+    result['_asan_segv'] = 'AddressSanitizer: SEGV' in out
+    return result
+
+
+def judge(code, out, seconds, name, gtest, timeout):
+    findings = sorted(set(m.strip() for m in re.findall(r'runtime error: [^\n]+', out)))[:5]
+    if code is None:
+        return {'status': 'failed', 'seconds': round(seconds, 3), 'findings': findings,
+                'detail': f'The test did not finish within {timeout} s. The code is probably waiting forever, for example for a hardware flag '
+                          'or a time value that never changes. A test must set that register or fake value first.\n' + tail(out, 1500)}
+    memory = summarize_sanitizer(out)
+    if gtest:
+        if re.search(r'\[\s+OK\s+\]', out) and code == 0:
+            return {'status': 'passed', 'seconds': round(seconds, 3), 'findings': findings, 'detail': ''}
+        if '[  SKIPPED ]' in out:
+            return {'status': 'skipped', 'seconds': round(seconds, 3), 'findings': findings, 'detail': tail(out, 1500)}
+        blocks = re.findall(r'^(?:\S*/tests/)?(\S+?:\d+): Failure\n(.*?)(?=^\S+:\d+: Failure|^\[  FAILED  \]|\Z)', out, re.M | re.S)
+        failure = '\n'.join(f'line {where.rsplit(":", 1)[1]}: ' + text.strip() for where, text in blocks)
+        detail = memory or failure or crash_text(code, out)
+        return {'status': 'failed', 'seconds': round(seconds, 3), 'findings': findings, 'detail': tail(detail, 3000), 'memory_error': bool(memory)}
+    match = [m for m in UNITY_LINE.finditer(out) if m.group(3) == name]
+    if match:
+        state, message = match[-1].group(4), (match[-1].group(5) or '').strip()
+        if state == 'PASS' and not memory:
+            return {'status': 'passed', 'seconds': round(seconds, 3), 'findings': findings, 'detail': ''}
+        if state == 'IGNORE':
+            return {'status': 'skipped', 'seconds': round(seconds, 3), 'findings': findings, 'detail': message}
+        where = f'line {match[-1].group(2)}: ' if match[-1].group(2) != '0' else ''
+        return {'status': 'failed', 'seconds': round(seconds, 3), 'findings': findings, 'memory_error': bool(memory),
+                'detail': memory or (where + message)}
+    return {'status': 'failed', 'seconds': round(seconds, 3), 'findings': findings, 'memory_error': bool(memory),
+            'detail': memory or crash_text(code, out)}
+
+
+def crash_text(code, out):
+    if code is not None and code < 0:
+        signal_name = {-11: 'a memory access fault (segmentation fault)', -6: 'an abort', -8: 'a math error (division by zero)',
+                       -4: 'an illegal instruction', -7: 'a bus error'}.get(code, f'signal {-code}')
+        return f'The program crashed with {signal_name} while running this test.\n' + tail(out, 2500)
+    if 'SEGV' in out:
+        return 'The program crashed with a memory access fault while running this test.\n' + tail(out, 2500)
+    return f'The test process ended without a result (exit code {code}).\n' + tail(out, 2500)
+
+
+def coverage(units, offset=0):
+    """Executed and missing lines of the module under test, merged over every build that ran tests."""
+    counts = {}
+    for unit in units:
+        if not (unit.dir / 'module.gcda').exists():
+            continue
+        code, out, _ = sh(['gcov', '--json-format', '--stdout', 'module.gcda'], cwd=str(unit.dir), timeout=60)
+        try:
+            data = json.loads(out[out.index('{'):])
+        except ValueError:
+            continue
+        for f in data.get('files', []):
+            if Path(f['file']).name != unit.source.name:
+                continue
+            for line in f.get('lines', []):
+                number = line['line_number'] - offset
+                if number > 0:
+                    counts[number] = counts.get(number, 0) + line.get('count', 0)
+    if not counts:
+        return None
+    executed = sorted(n for n, c in counts.items() if c > 0)
+    missing = sorted(n for n, c in counts.items() if c == 0)
+    return {'lines_executed': executed, 'lines_missing': missing, 'percent': round(100 * len(executed) / len(counts), 1)}
+
+
+def run_unit(job, spec, index):
+    timeout = int(job.get('test_timeout', 10))
+    select = set(spec.get('select') or [])
+    variants = ['checked', 'plain'] if job.get('memory_check', True) else ['plain']
+    built = {}
+    unit = Unit(job, spec, index, variants[0])
+    report = unit.build()
+    if not report['ok'] and variants[0] == 'checked':
+        # Some projects do not build with memory checking; the plain build still runs the tests.
+        unit = Unit(job, spec, index, 'plain')
+        report = unit.build()
+        variants = ['plain']
+    built[variants[0]] = (unit, report)
+    out = {'module': spec['module'], 'build': {k: v for k, v in report.items() if k not in ('tests', 'binaries')},
+           'memory_check': variants[0] == 'checked', 'tests': [], 'collected': [], 'files': []}
+    if not report['ok']:
+        out['build']['log'] = report.get('log', '')
+        return out
+    for test in report['tests']:
+        info = {k: v for k, v in test.items() if k != 'binary'}
+        out['files'].append(info)
+        if not test['ok']:
+            continue
+        for name in test['names']:
+            if select and name not in select:
+                continue
+            test_id = test['path'] + '::' + name
+            out['collected'].append(test_id)
+            result = run_test(test['binary'], name, test['gtest'], timeout)
+            if variants[0] == 'checked' and result['status'] == 'failed' and result.get('_asan_segv'):
+                # Memory checking reserves some register addresses (for example the Cortex-M system area);
+                # an access fault there is confirmed by repeating the test without memory checking.
+                if 'plain' not in built:
+                    plain = Unit(job, spec, index, 'plain')
+                    built['plain'] = (plain, plain.build())
+                plain_unit, plain_report = built['plain']
+                binary = next((t.get('binary') for t in plain_report.get('tests', []) if t.get('path') == test['path'] and t.get('ok')), None)
+                if binary:
+                    result = run_test(binary, name, test['gtest'], timeout)
+                    result['memory_check'] = 'not available for this test (it uses processor registers that memory checking reserves)'
+            result.pop('_asan_segv', None)
+            out['tests'].append({'id': test_id, 'name': name, 'path': test['path'], **result})
+    if job.get('coverage', True):
+        out['coverage'] = coverage([u for u, _ in built.values()], 1 if spec['module'].endswith('.ino') else 0)
+    return out
+
+
+def probe_unit(job, spec, index):
+    """Can the module be built on the host, and what does it need from outside itself?"""
+    unit = Unit(job, {**spec, 'tests': []}, index, 'plain')
+    unit.flags = BASE_FLAGS
+    support = unit.support_objects()
+    module_obj = unit.dir / 'module.o'
+    ok, out = unit.compile(unit.source, module_obj)
+    if not ok:
+        return {'module': spec['module'], 'ok': False, 'log': tail(out, 6000), 'missing_headers': sorted(set(MISSING_HEADER.findall(out)))}
+    externals, _ = unit.externals(module_obj, support)
+    fakes = unit.make_fakes(externals)
+    code, text, _ = sh(['gcc' if not unit.cxx else 'g++', '-c', '-w', '-I' + str(FFF), '-I' + str(unit.dir), *include_flags(job, unit.module_dir),
+                        *([] if not unit.cxx else ['-x', 'c++']), str(fakes['source']), '-o', str(unit.dir / 'f.o')])
+    return {'module': spec['module'], 'ok': code == 0, 'fakes': fakes_public(fakes), 'fakes_header': (unit.dir / 'tf_fakes.h').read_text(),
+            'log': '' if code == 0 else tail(text, 4000)}
+
+
+def mutate(job):
+    """Run the tests once per planted bug; a bug is caught if a test that passed now fails or the build breaks."""
+    results = []
+    base_select = job.get('passing') or {}
+    for index, mutant in enumerate(job.get('mutants', [])):
+        WORK_U = WORK / f'm{index}'
+        sub = dict(job, mutation=mutant, memory_check=False, coverage=False)
+        spec = next(s for s in job['units'] if s['module'] == mutant['path'])
+        spec = dict(spec, select=base_select.get(mutant['path']))
+        started = time.monotonic()
+        try:
+            outcome = run_unit(sub, spec, 1000 + index)
+        except BuildError as failure:
+            outcome = {'build': {'ok': False, 'log': str(failure)}, 'tests': []}
+        caught = (not outcome['build'].get('ok')) or any(t['status'] != 'passed' for t in outcome['tests'])
+        results.append({'id': mutant['id'], 'caught': caught, 'seconds': round(time.monotonic() - started, 2)})
+        shutil.rmtree(WORK / f'u{1000 + index}', ignore_errors=True)
+    return {'mutants': results}
+
+
+def existing(job):
+    """The project's own host tests through CMake/CTest, when it defines them."""
+    root = Path(job['root'])
+    build = WORK / 'existing'
+    code, out, _ = sh(['cmake', '-S', str(root), '-B', str(build), '-DCMAKE_BUILD_TYPE=Debug', '-DBUILD_TESTING=ON'], timeout=300)
+    if code != 0:
+        return {'collected': [], 'tests': [], 'collection_errors': [{'detail': 'The project build could not be configured on the host:\n' + tail(out, 4000)}], 'exit_code': 2}
+    code, out, _ = sh(['cmake', '--build', str(build), '-j4'], timeout=900)
+    if code != 0:
+        return {'collected': [], 'tests': [], 'collection_errors': [{'detail': 'The project did not build on the host:\n' + tail(out, 4000)}], 'exit_code': 2}
+    junit = build / 'ctest.xml'
+    code, out, _ = sh(['ctest', '--test-dir', str(build), '--output-junit', str(junit), '--timeout', '60'], timeout=1200)
+    tests = []
+    if junit.exists():
+        for m in re.finditer(r'<testcase name="([^"]+)"[^>]*?(?:time="([\d.]+)")?[^>]*?status="(\w+)"[^>]*?(/>|>(.*?)</testcase>)', junit.read_text(errors='replace'), re.S):
+            status = {'run': 'passed', 'fail': 'failed', 'notrun': 'skipped', 'disabled': 'skipped'}.get(m.group(3), 'failed')
+            tests.append({'id': 'ctest::' + m.group(1), 'status': status, 'origin': 'existing', 'detail': tail(re.sub(r'<[^>]+>', '', m.group(5) or ''), 2000)})
+    return {'collected': [t['id'] for t in tests], 'tests': tests, 'collection_errors': [] if tests else [{'detail': 'CTest found no tests.\n' + tail(out, 2000)}],
+            'exit_code': 0 if tests and all(t['status'] != 'failed' for t in tests) else (1 if tests else 2)}
+
+
+GDB_TRACE = r"""
+import gdb, json, os
+TEST = os.environ['TF_TEST']
+FILES = set(os.environ['TF_FILES'].split('|'))
+OUT = os.environ['TF_OUT']
+LIMIT = int(os.environ.get('TF_STEPS', '3000'))
+MODULE = os.environ['TF_MODULE']
+GLOBALS = [g for g in os.environ.get('TF_GLOBALS', '').split('|') if g]
+gdb.execute('set pagination off')
+gdb.execute('set confirm off')
+gdb.execute('set print pretty off')
+gdb.execute('set print elements 16')
+gdb.execute('set width 0')
+lines, last = [], None
+def local_values(frame):
+    values = []
+    try:
+        block = frame.block()
+    except RuntimeError:
+        return values
+    seen = set()
+    current = frame.find_sal().line
+    while block is not None and len(values) < 12:
+        for symbol in block:
+            # A local declared on this line or later holds leftover memory, not a value of the program yet.
+            if symbol.is_variable and symbol.line and current and symbol.line >= current:
+                continue
+            if (symbol.is_variable or symbol.is_argument) and symbol.name not in seen:
+                seen.add(symbol.name)
+                try:
+                    text = str(symbol.value(frame))
+                except Exception:
+                    continue
+                values.append(symbol.name + ' = ' + text[:60].replace('\n', ' '))
+        if block.function is not None:
+            break
+        block = block.superblock
+    if os.path.basename(frame.find_sal().symtab.filename) == MODULE:
+        for name in GLOBALS:
+            try:
+                values.append(name + ' = ' + str(gdb.parse_and_eval("'" + MODULE + "'::" + name))[:60].replace('\n', ' '))
+            except gdb.error:
+                pass
+    return values
+try:
+    gdb.execute('break ' + os.environ['TF_BREAK'], to_string=True)
+    gdb.execute('run ' + os.environ['TF_ARGS'], to_string=True)
+    start_depth = None
+    for _ in range(LIMIT * 3):
+        frame = gdb.selected_frame()
+        sal = frame.find_sal()
+        name = os.path.basename(sal.symtab.filename) if sal.symtab else ''
+        depth = 0
+        f = frame
+        while f is not None:
+            depth += 1
+            f = f.older()
+        if start_depth is None:
+            start_depth = depth
+        if depth < start_depth:
+            break
+        if name in FILES:
+            key = (name, sal.line, depth)
+            if key != last:
+                lines.append({'file': name, 'line': sal.line, 'function': frame.name(), 'values': local_values(frame)})
+                last = key
+            if len(lines) >= LIMIT:
+                break
+            gdb.execute('step', to_string=True)
+        else:
+            # Unity, fakes and the C library: run to their end and note what a fake returned.
+            called = frame.name() or ''
+            before = gdb.history_count()
+            gdb.execute('finish', to_string=True)
+            if gdb.history_count() > before and called and not called.startswith(('Unity', 'Test', 'tf_', '_')):
+                lines.append({'file': '(fake)', 'line': 0, 'function': called, 'values': ['returned ' + str(gdb.history(0))[:60]]})
+except gdb.error as failure:
+    if 'No frame' not in str(failure) and 'not being run' not in str(failure):
+        lines.append({'file': '(trace)', 'line': 0, 'function': '', 'values': ['stopped: ' + str(failure)[:120]]})
+with open(OUT, 'w') as handle:
+    json.dump(lines, handle)
+gdb.execute('kill', to_string=True)
+"""
+
+
+def file_statics(source):
+    """Names of the module's file-level static variables, shown in traces because tests cannot see them."""
+    text = re.sub(r'/\*.*?\*/|//[^\n]*', '', Path(source).read_text(errors='replace'), flags=re.S)
+    names, depth = [], 0
+    for line in text.splitlines():
+        if depth == 0:
+            match = re.match(r'\s*static\s+(?:volatile\s+|const\s+)*[\w\s\*]+?\b(\w+)\s*(?:\[[^\]]*\])?\s*(?:=[^;]*)?;', line)
+            if match and '(' not in line.split('=')[0]:
+                names += [match.group(1)] + re.findall(r',\s*\**\s*(\w+)\s*(?=[,;=\[])', line.split('=')[0])
+        depth += line.count('{') - line.count('}')
+    return list(dict.fromkeys(names))[:12]
+
+
+def trace(job):
+    """Line-by-line record of what failing tests really executed, with variable values (for the failure judge)."""
+    spec = job['units'][0]
+    unit = Unit(dict(job, coverage=False), spec, 0, 'plain')
+    unit.flags = BASE_FLAGS + ['-fno-inline']
+    report = unit.build()
+    script = WORK / 'trace.py'
+    script.write_text(GDB_TRACE)
+    traces = {}
+    module_name = unit.source.name
+    for test in report.get('tests', []):
+        if not test.get('ok'):
+            continue
+        files = module_name + '|' + Path(test['path']).name
+        for name in job.get('trace', []):
+            if name not in test['names']:
+                continue
+            out = WORK / ('trace_' + re.sub(r'\W', '_', name) + '.json')
+            if test['gtest']:
+                suite_name, case = name.split('.', 1)
+                breakpoint, args = f'{suite_name}_{case}_Test::TestBody', f'--gtest_filter={name}'
+            else:
+                breakpoint, args = name, name
+            env = dict(os.environ, TF_TEST=name, TF_FILES=files, TF_OUT=str(out), TF_BREAK=breakpoint, TF_ARGS=args, HOME='/tmp',
+                       TF_MODULE=module_name, TF_GLOBALS='|'.join(file_statics(unit.source)))
+            sh(['gdb', '-q', '-nx', '-batch', '-x', str(script), test['binary']], cwd=str(unit.dir), timeout=150, env=env)
+            if out.exists():
+                steps = json.loads(out.read_text())
+                sources = {}
+                for path in (unit.source, unit.dir / 'tests' / test['path']):
+                    try:
+                        sources[path.name] = path.read_text(errors='replace').splitlines()
+                    except OSError:
+                        pass
+                text = ['Each line shows the variable values right AFTER that line ran.']
+                for index, step in enumerate(steps):
+                    code = sources.get(step['file'], [])
+                    line = code[step['line'] - 1].strip()[:120] if 0 < step['line'] <= len(code) else ''
+                    where = f"{step['file']}:{step['line']}" if step['line'] else step['file']
+                    if step['line']:
+                        # gdb shows values before a line runs, which at a function's first line includes locals that
+                        # hold leftover memory; the next stop in the same function shows the real result of this line.
+                        after = next((s for s in steps[index + 1:] if s['line']), None)
+                        values = after['values'] if after and after['function'] == step['function'] and after['file'] == step['file'] else []
+                    else:
+                        values = step['values']
+                    text.append(f"{where} {step['function']}: {line}" + (' | ' + ', '.join(values) if values else '')[:400])
+                traces[test['path'] + '::' + name] = compress_trace(text, steps, len(steps) >= LIMIT_STEPS)
+    return {'traces': traces}
+
+
+LIMIT_STEPS = 3000
+
+
+def compress_trace(text, steps, cut, head=40, tail=160, budget=14000):
+    """Long loops (parsers, buffers) produce thousands of steps; the decision usually happens at the end. Keep the start,
+    summarise the middle as line counts and keep the end in full, so the judge sees the lines that decided the result."""
+    header, body = text[:1], text[1:]
+    if len(body) > head + tail:
+        middle = steps[head:len(body) - tail]
+        counts = {}
+        for step in middle:
+            if step['line']:
+                key = f"{step['file']}:{step['line']} {step['function']}"
+                counts[key] = counts.get(key, 0) + 1
+        summary = ', '.join(f'{k} ×{v}' for k, v in sorted(counts.items(), key=lambda kv: -kv[1])[:25])
+        body = body[:head] + [f'... {len(middle)} steps skipped here (loop repetitions). Lines run in between: {summary}'] + body[-tail:]
+    if cut:
+        body.append(f'(trace stopped after {LIMIT_STEPS} steps; the test had not finished yet)')
+    result = '\n'.join(header + body)
+    if len(result) > budget:
+        # Keep the end, where the result is decided.
+        result = header[0] + '\n...\n' + result[-(budget - len(header[0]) - 5):]
+    return result
+
+
+def main():
+    job = json.loads(Path(sys.argv[2] if len(sys.argv) > 2 else '/control/job.json').read_text())
+    marker = sys.argv[1]
+    WORK.mkdir(parents=True, exist_ok=True)
+    write_shims(job)
+    action = job['action']
+    try:
+        if action == 'probe':
+            result = {'units': [probe_unit(job, spec, i) for i, spec in enumerate(job['units'])]}
+        elif action == 'run':
+            result = {'units': [run_unit(job, spec, i) for i, spec in enumerate(job['units'])]}
+        elif action == 'mutate':
+            result = mutate(job)
+        elif action == 'existing':
+            result = existing(job)
+        elif action == 'analyze':
+            result = analyze(job)
+        elif action == 'trace':
+            result = trace(job)
+        else:
+            result = {'error': 'unknown action'}
+    except BuildError as failure:
+        result = {'error': str(failure)}
+    print('\n' + marker + json.dumps(result), flush=True)
+
+
+def analyze(job):
+    """Static analysis of the selected modules: problems found without running the code."""
+    root = Path(job['root'])
+    files = [str(root / s['module']) for s in job['units']]
+    code, out, _ = sh(['cppcheck', '--enable=warning,performance,portability', '--inline-suppr', '--quiet',
+                       '--template={file}|{line}|{severity}|{id}|{message}', *include_flags(job), *files], timeout=300)
+    findings = []
+    for line in out.splitlines():
+        parts = line.split('|', 4)
+        if len(parts) == 5 and parts[2] in ('error', 'warning', 'performance', 'portability'):
+            findings.append({'path': str(Path(parts[0]).relative_to(root)) if parts[0].startswith(str(root)) else parts[0],
+                             'line': int(parts[1]) if parts[1].isdigit() else 0, 'severity': parts[2], 'id': parts[3], 'message': parts[4]})
+    return {'findings': findings[:200]}
+
+
+if __name__ == '__main__':
+    main()

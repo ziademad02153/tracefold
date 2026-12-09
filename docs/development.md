@@ -9,7 +9,10 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 npm.cmd ci
 docker build -t tracefold-pytest:1 runner
+docker build -t tracefold-cpp:1 runner/cpp
 ```
+
+The second image is for C/C++ firmware (gcc/g++, gdb, gcov, cppcheck, Unity, GoogleTest, fff, AVR headers). Tracefold builds it on first use if it is missing; building it ahead saves a few minutes on the first firmware run.
 
 Docker Desktop must use Linux containers. GitHub/registry access supports acquisition/preparation; company Ollama access is needed for real generation, not existing-test execution.
 

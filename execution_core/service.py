@@ -42,8 +42,12 @@ class ExecutionService:
         return self.providers[key]
 
     def discover(self, repo, ref, provider_id, component):
-        provider = self.provider(provider_id)
         snapshot = self.snapshots(repo, ref)
+        if provider_id == 'auto':
+            # The first provider that recognises the project wins; the last registered one is the fallback.
+            provider_id = next((key for key, item in self.providers.items() if hasattr(item, 'looks_like') and item.looks_like(snapshot, component)),
+                               next(iter(self.providers)))
+        provider = self.provider(provider_id)
         return {"source": snapshot.public(), "provider_id": provider.id, "provider_version": provider.version,
                 "capabilities": list(provider.capabilities), "discovery": provider.discover(snapshot, component)}
 
@@ -353,6 +357,12 @@ class ExecutionService:
             row = connection.execute(select(self.profiles).where(self.profiles.c.id == profile_id)).one()
             connection.execute(update(self.profiles).where(self.profiles.c.id == profile_id, self.profiles.c.token == token).values(
                 state="ready" if environment else "blocked", payload={**row.payload, "environment": environment, "error": error}))
+        previous = row.payload.get("environment")
+        if previous and previous.get("id") != (environment or {}).get("id"):
+            try:
+                getattr(self._provider_for(profile), "release_environment", lambda _: None)(previous)
+            except Exception:
+                pass  # cleanup must never fail a preparation
         return self.get(profile_id)
 
     def run(self, profile_id, profile_hash, suite_id=None, suite_hash=None):

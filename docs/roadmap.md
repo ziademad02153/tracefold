@@ -18,7 +18,7 @@ What is finished, what comes next, and how each step is accepted. Dates are not 
 
 Known limits: the generated-test protection score levels off at about 75% on large modules, and code that talks to hardware drivers on import cannot be tested without simulation. Phase 2 removes the second limit.
 
-## Phase 2: Embedded (next)
+## Phase 2: Embedded (in progress)
 
 The company builds home appliances, electronics and robots. Embedded support is delivered in three steps, each usable on its own.
 
@@ -27,6 +27,20 @@ The company builds home appliances, electronics and robots. Embedded support is 
 | 2.1 Hardware simulation for Python | Device libraries (NI-DAQ, serial, GPIO, CAN, Modbus) are replaced by recorded or scripted fakes, so control software can be tested without the device | A real company Python control app that imports a hardware driver runs its tests with no device connected, and a seeded control fault is caught |
 | 2.2 C / C++ on the host | Firmware logic compiled for the PC: Unity / CMock or GoogleTest, fff for fake hardware registers, gcov coverage, the same review and fix loop | A real firmware module builds on the host, generated tests are reviewed, a seeded fault is caught and a repaired build passes the same tests |
 | 2.3 Simulator and lab hardware | Renode / QEMU runs of the real firmware image, then an optional lab worker that flashes, resets and reads a physical board | The same approved suite runs on simulator and on hardware, with the results kept apart |
+
+### Step 2.2 progress: C / C++ on the host
+
+Available for trial in the app. Choose a firmware folder or repository and Tracefold detects it on its own (provider `c-host`).
+
+| Area | State |
+|---|---|
+| Detection of Cortex-M (STM32 HAL, CMSIS), AVR, Arduino and plain C/C++; build defines read from Makefile, CMake, PlatformIO and CubeMX files | Done |
+| Each firmware file built alone in a network-less Docker container (`tracefold-cpp:1`); every outside function becomes a controllable fake (fff), peripheral registers become ordinary memory | Done |
+| Unity for C, GoogleTest for C++; one process per test, memory and undefined-behaviour checking (AddressSanitizer, UBSan), hang detection, gcov line coverage | Done |
+| AI-written tests with trial run, build repair, failure judging backed by line-by-line gdb traces, correction against documented rules, removal of tests that stay wrong | Done |
+| Protection score: planted mistakes in the firmware (operators, limits, bit masks, removed calls) | Done |
+| Static checks (cppcheck) and undefined-behaviour notes shown on the results page | Done |
+| Acceptance on a real company firmware module | Open |
 
 ## Phase 3: Team service
 

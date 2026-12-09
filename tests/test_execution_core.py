@@ -90,6 +90,16 @@ class CoreTests(unittest.TestCase):
         with self.assertRaises(ProviderError):
             self.service.prepare(profile['id'],profile['profile_hash'])
 
+    def test_replaced_environment_is_released(self):
+        profile=self.create()
+        released=[]
+        self.provider.release_environment=released.append
+        first=self.service.prepare(profile['id'],profile['profile_hash'])
+        self.assertEqual(released,[])
+        self.provider.prepare=lambda *args:{'status':'ready','id':'emulator-state:43','target':'contract-test-device'}
+        self.service.prepare(profile['id'],first['profile_hash'])
+        self.assertEqual([e['id'] for e in released],['emulator-state:42'])
+
     def test_environment_preparation_failure_remains_visible(self):
         profile=self.create()
         def fail(*args):

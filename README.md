@@ -4,7 +4,7 @@
 
 <p align="center">
   <img alt="Python: available" src="https://img.shields.io/badge/Python-available-34d399?style=flat-square&logo=python&logoColor=white" />
-  <img alt="Embedded: next" src="https://img.shields.io/badge/Embedded%20C%2FC%2B%2B-next-fbbf24?style=flat-square" />
+  <img alt="C/C++ firmware: preview" src="https://img.shields.io/badge/C%2FC%2B%2B%20firmware-preview-fbbf24?style=flat-square" />
   <img alt="AI: on-premise" src="https://img.shields.io/badge/AI-on--premise%20Ollama-00aeef?style=flat-square" />
   <img alt="React + FastAPI" src="https://img.shields.io/badge/stack-React%20%C2%B7%20FastAPI-111827?style=flat-square" />
 </p>
@@ -23,7 +23,7 @@
 
 **Tracefold** writes tests for your project with an AI model running on your company's own server. It runs those tests itself and fixes the broken ones before you see them. Each test is then shown to you as one plain sentence to keep or remove. Once you approve, it runs them, explains every failure in plain language and gives you a ready-made fix request. After the fix, it proves the change with the **same** approved tests.
 
-It is built for a company that makes home appliances, electronics and robots. **Python is fully supported today. Embedded C/C++ and hardware come next.**
+It is built for a company that makes home appliances, electronics and robots. **Python is fully supported today. C/C++ firmware (STM32 and other Cortex-M, AVR, Arduino, plain C/C++) is available as a preview: it is tested on the PC with fake hardware. Simulators and real boards come next.**
 
 ## Why Tracefold
 
@@ -83,6 +83,17 @@ There are two depths. **Quick** takes about 1 minute per file and is good for a 
 
 The project's **own existing tests** run as well, in the same isolated environment, so you see both side by side. Framework-aware hints cover FastAPI, Flask, Qt (pytest-qt), asyncio and command-line tools.
 
+For **C/C++ firmware**, these are added:
+
+| Type | What it means here |
+|---|---|
+| **Hardware fakes** | Every driver or HAL call is replaced by a fake whose return values each test sets (sensor readings, status codes, pin levels) |
+| **Registers** | Peripheral registers are ordinary memory, so tests set inputs and check what the firmware wrote |
+| **Interrupts** | Interrupt handlers are called directly as functions |
+| **Exact limits** | One test at, just below and just above every documented limit, with the expected result taken from the documentation |
+| **Memory safety** | Every test runs with memory and undefined-behaviour checking: out-of-bounds writes, overflows and bad pointers are reported in plain language |
+| **Code checker** | A static checker (cppcheck) lists risky code without running it |
+
 ## Proven on real projects
 
 Tracefold was run on public Python libraries using the same steps a first-time user takes ([full report](docs/validation/open-source-trials-2026-11-30.md)):
@@ -95,6 +106,8 @@ Tracefold was run on public Python libraries using the same steps a first-time u
 
 The failure judge reached **6 / 6 correct verdicts** on injected real defects once execution traces were added ([report](docs/validation/draft-quality-2026-11-30.md)).
 
+For C/C++ firmware, on an STM32 sample with two planted bugs (an off-by-one frame length and an "at or above" limit), both bugs were caught, no test failed falsely and the protection score reached **78%** at Quick depth ([report](docs/validation/firmware-host-2026-12-03.md)).
+
 ## Embedded roadmap
 
 <p align="center">
@@ -104,14 +117,14 @@ The failure judge reached **6 / 6 correct verdicts** on injected real defects on
 | Step | What it brings | Done when |
 |---|---|---|
 | **2.1 Hardware simulation** | Device libraries (NI-DAQ, serial, GPIO, CAN, Modbus) are replaced by scripted fakes, so control software is tested with no device connected | A real company control app runs its tests on a laptop and a seeded control fault is caught |
-| **2.2 C / C++ on the PC** | Firmware logic built for the host with Unity / CMock or GoogleTest, fake hardware registers (fff) and gcov coverage, plus the same review and fix loop | A real firmware module is tested on the host and a repaired build passes the same tests |
+| **2.2 C / C++ on the PC** (preview available) | Each firmware file built alone on the PC in Docker: every outside function becomes a controllable fake, hardware registers become plain memory, Unity or GoogleTest runs each test in its own process with memory checking and coverage, plus the same review and fix loop | A real company firmware module is tested on the host and a repaired build passes the same tests |
 | **2.3 Simulator & real board** | Renode / QEMU runs of the real firmware image, then a lab worker that flashes, resets and reads a physical board | The same approved suite runs on simulator and hardware, with the results kept apart |
 
 Details and acceptance rules: [docs/roadmap.md](docs/roadmap.md).
 
 ## Quick start
 
-Requirements: **Windows**, **Python 3.11+**, **Node.js 22**, and network access to the company Ollama server.
+Requirements: **Windows**, **Python 3.11+**, **Node.js 22**, and network access to the company Ollama server. C/C++ firmware also needs **Docker Desktop** (Linux containers).
 
 ```powershell
 git clone https://github.com/ziademad02153/tracefold.git
@@ -144,6 +157,7 @@ Models can be changed in the app under **Advanced → AI models**. All settings 
 | API and composition (FastAPI) | [`app.py`](app.py), [`execution_api.py`](execution_api.py) |
 | Shared lifecycle: approval, runs, background jobs | [`execution_core/`](execution_core) |
 | Python provider: environments, generation, quality checks, mutation | [`providers/`](providers) |
+| C/C++ firmware provider and its Docker harness | [`providers/cpp_*.py`](providers), [`runner/cpp/`](runner/cpp) |
 | Demo project | [`examples/demo-oven/`](examples/demo-oven) |
 
 Each test run uses an isolated virtual environment with no credentials passed in. Approved suites are locked by SHA-256 hash, so nothing runs unless a person approved it. More detail: [architecture](docs/architecture/overview.md).
@@ -160,4 +174,4 @@ Each test run uses an isolated virtual environment with no credentials passed in
 
 ---
 
-<p align="center"><sub>Tracefold · internal testing platform · Python today, embedded next</sub></p>
+<p align="center"><sub>Tracefold · internal testing platform · Python today, C/C++ firmware in preview</sub></p>

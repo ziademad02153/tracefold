@@ -125,6 +125,14 @@ try{
     assert(await p.getByRole('button',{name:'Download report'}).isVisible())
   })
 
+  await test('Results list risky code found while checking, without style notes',async p=>{
+    await go(p,run2Route)
+    await p.getByRole('heading',{name:'Risky code to look at'}).waitFor()
+    assert(await p.getByText('Array index 16 is out of bounds.').isVisible())
+    assert(await p.getByText(/signed integer overflow/).isVisible())
+    assert.equal(await p.getByText('Unused variable.').count(),0)
+  })
+
   await test('Run history lists runs and opens the chosen one',async p=>{
     await go(p,'runs/'+encoded)
     const open=p.getByRole('link',{name:/Open/}).first()

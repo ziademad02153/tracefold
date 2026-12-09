@@ -321,6 +321,12 @@ ${failing.length?`<h2>Problems to fix (${failing.length})</h2><ul>${rows}</ul>`:
         </button>
       </div>
     </section>}
+    {(()=>{const ub=run.findings?.undefined_behaviour||[];const sa=(run.findings?.static_analysis||[]).filter(f=>f.severity!=='style'&&f.severity!=='information');if(!ub.length&&!sa.length)return null
+      return <section className="surface"><div className="section-heading"><div><p className="eyebrow">Found while checking</p><h2>Risky code to look at</h2></div></div>
+        <p className="field-help">These are not failed tests. They are places where the code did something unsafe while running, or patterns a code checker flagged without running it. Each one is worth a look by the engineer who owns the file.</p>
+        {!!ub.length&&<><h3>Unsafe behaviour seen while the tests ran ({ub.length})</h3><ul className="finding-list">{ub.slice(0,30).map((f,i)=><li key={i}><strong>{caseName(f.test)}</strong> · {f.message}</li>)}</ul></>}
+        {!!sa.length&&<><h3>Flagged by the code checker ({sa.length})</h3><ul className="finding-list">{sa.slice(0,30).map((f,i)=><li key={i}><span className="location">{f.path}:{f.line}</span> · {f.message} <span className="case-origin">{f.severity}</span></li>)}</ul></>}
+      </section>})()}
     <section className="surface"><div className="section-heading"><div><p className="eyebrow">Every test</p><h2>All test results</h2></div><label className="compact-label">Show cases<select aria-label="Filter test results" value={filter} onChange={e=>setFilter(e.target.value)}><option value="all">All cases ({run.tests.length})</option><option value="attention">Needs review ({attention.length})</option><option value="passed">Passed ({run.tests.length-attention.length})</option></select></label></div>
       <label htmlFor="case-search">Find a test</label><input id="case-search" type="search" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search case name or file path"/><p className="field-help" role="status">Showing {visible.length} of {filtered.length} matching cases</p>
       {!visible.length&&<p className="empty-state">No cases match this filter. Choose All cases to view the execution inventory.</p>}

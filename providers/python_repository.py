@@ -68,6 +68,12 @@ class PythonRepositoryProvider:
         if self.mode not in ('auto','docker','local'):
             raise ValueError('TRACEFOLD_EXECUTION_MODE must be auto, docker or local.')
 
+    def release_environment(self,environment):
+        """Delete the Docker image of an environment that was replaced, so repeated preparation does not fill the disk."""
+        image=(environment or {}).get('id','')
+        if (environment or {}).get('target')=='docker-linux' and re.fullmatch(r'sha256:[0-9a-f]{64}',image):
+            remove('image',image)
+
     def environment_usable(self,snapshot,config,environment):
         if environment.get('target')!='local-python':
             return True

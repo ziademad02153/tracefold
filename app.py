@@ -364,8 +364,10 @@ from execution_core.service import ExecutionService
 from execution_api import create_execution_router
 from snapshot_store import GithubSnapshots
 from providers.python_repository import PythonRepositoryProvider
+from providers.cpp_repository import CHostProvider
 
-execution_service = ExecutionService(engine, {'python-pytest': PythonRepositoryProvider(environments_dir=os.getenv('TRACEFOLD_ENVIRONMENTS_DIR') or data_root / 'environments')},
+execution_service = ExecutionService(engine, {'c-host': CHostProvider(),
+                                              'python-pytest': PythonRepositoryProvider(environments_dir=os.getenv('TRACEFOLD_ENVIRONMENTS_DIR') or data_root / 'environments')},
     GithubSnapshots(snapshot_directory(root, data_root), github, connected, local_resolver=lambda r: LOCAL_PROJECTS.get(r)))
 from execution_core.jobs import JobManager
 

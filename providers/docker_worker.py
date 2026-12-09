@@ -1,4 +1,4 @@
-"""Bounded local Docker transport used by the Python provider, not the core."""
+"""Bounded local Docker transport used by the providers, not the core."""
 import subprocess
 import threading
 
@@ -59,10 +59,10 @@ def remove(kind, name):
         pass
 
 
-def run_args(name, network='none', readonly=True):
+def run_args(name, network='none', readonly=True, memory='1g', pids=128, tmp='rw,nosuid,size=256m'):
     args = ['docker','run','--name',name,'--pull=never','--network='+network,
-            '--cap-drop=ALL','--security-opt=no-new-privileges','--memory=1g','--cpus=2',
-            '--pids-limit=128','--log-driver=none','--tmpfs','/tmp:rw,nosuid,size=256m']
+            '--cap-drop=ALL','--security-opt=no-new-privileges','--memory='+memory,'--cpus=2',
+            '--pids-limit='+str(pids),'--log-driver=none','--tmpfs','/tmp:'+tmp]
     if readonly:
         args.append('--read-only')
     return args

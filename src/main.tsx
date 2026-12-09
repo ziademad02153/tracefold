@@ -10,7 +10,9 @@ import type { ExecutionActivity } from './executionTypes'
 import { RepositoryExecution } from './RepositoryExecution'
 import { PythonEnvironmentForm, pythonDefaults } from './providers/PythonEnvironmentForm'
 import {PythonGenerationOptions} from './providers/PythonGenerationOptions'
-const providerViews = {'python-pytest': {label:'Python / pytest', Editor:PythonEnvironmentForm, defaults:pythonDefaults,supportsGeneration:true,GenerationOptions:PythonGenerationOptions}}
+import { CppEnvironmentForm, cppDefaults } from './providers/CppEnvironmentForm'
+const providerViews = {'python-pytest': {label:'Python / pytest', Editor:PythonEnvironmentForm, defaults:pythonDefaults,supportsGeneration:true,GenerationOptions:PythonGenerationOptions},
+  'c-host': {label:'C / C++ firmware', Editor:CppEnvironmentForm, defaults:cppDefaults,supportsGeneration:true,GenerationOptions:PythonGenerationOptions}}
 import { ProjectHome, ProjectNavigation } from './ProjectHome'
 import { ProjectRuns } from './ProjectRuns'
 import {ProjectGeneratedTests} from './ProjectGeneratedTests'

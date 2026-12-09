@@ -168,6 +168,23 @@ class Triage(BaseModel):
     items: list[Verdict]
 
 
+class ReasonedVerdict(BaseModel):
+    """Same fields, but the conclusion is written before the label, so the label cannot contradict it."""
+    model_config = ConfigDict(extra='forbid', strict=True)
+    test: str = Field(max_length=200)
+    test_expects: str = Field(min_length=1, max_length=400)
+    code_does: str = Field(min_length=1, max_length=400)
+    requirement: str = Field(min_length=1, max_length=600)
+    explanation: str = Field(min_length=1, max_length=700)
+    verdict: str = Field(pattern='^(code_bug|wrong_expectation|unclear)$')
+    confidence: str = Field(pattern='^(high|medium|low)$')
+
+
+class ReasonedTriage(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    items: list[ReasonedVerdict]
+
+
 TRIAGE_PROMPT = (
     'You review failing automated tests for an engineer who may not be a programmer. For every failure, work in this order. '
     'test_expects: the exact sequence of steps the test performs and the outcome it asserts. '
@@ -189,26 +206,46 @@ TRIAGE_PROMPT = (
     'likely wrong and what to do next. Use the exact test names given. Return schema-valid JSON.')
 
 
-def triage(source_context, files, failures, seconds, traces=None):
-    """Classify failures; failures is a list of {'test','path','detail'}; traces maps 'path::test' to step facts."""
+def _clip_trace(trace, keep_end):
+    """Python traces keep their start (unchanged behaviour). C/C++ traces keep their end, where loops finish and the
+    result is decided, plus the first lines for orientation."""
+    if len(trace) <= 6000 or not keep_end:
+        return trace[:6000]
+    return trace[:1500] + '\n... (middle of the trace left out) ...\n' + trace[-7500:]
+
+
+def triage(source_context, files, failures, seconds, traces=None, reasoned=False, guidance=''):
+    """Classify failures; failures is a list of {'test','path','detail'}; traces maps 'path::test' to step facts.
+    reasoned=True asks for the conclusion before the verdict label (used for C/C++, where the label otherwise drifted)."""
     traces = traces or {}
     if not failures:
         return {'items': []}
     by_path = {}
     for item in failures:
         by_path.setdefault(item['path'], []).append(item)
+    if reasoned:
+        # C/C++ traces are long; a few failures per call keep every trace inside the model's context window.
+        batches = {}
+        for path, group in by_path.items():
+            for start in range(0, len(group), 4):
+                batches[(path, start)] = group[start:start + 4]
+        groups = [(path, group) for (path, _), group in batches.items()]
+    else:
+        groups = list(by_path.items())
     items = []
     started = monotonic()
-    for index, (path, group) in enumerate(by_path.items()):
-        report('triage', f'Working out why {len(group)} test(s) fail…', index, len(by_path))
+    for index, (path, group) in enumerate(groups):
+        report('triage', f'Working out why {len(group)} test(s) fail…', index, len(groups))
         content = next((f['content'] for f in files if f['path'] == path), '')
         payload = {'test_file': {'path': path, 'source': content[:60000]}, 'product_sources': source_context,
                    'failures': [{'test': f['test'], 'diagnostic': (f['detail'] or '')[-3000:],
                                  'diagnostic_escaped': _escaped((f['detail'] or '')[-3000:]),
-                                 'execution_trace': traces.get(f['path'] + '::' + f['test'], 'not available')[:6000]} for f in group]}
-        messages = [{'role': 'system', 'content': TRIAGE_PROMPT}, {'role': 'user', 'content': json.dumps(payload)}]
+                                 'execution_trace': _clip_trace(traces.get(f['path'] + '::' + f['test'], 'not available'), reasoned)} for f in group]}
+        prompt = TRIAGE_PROMPT + guidance + (' Write explanation before verdict, then choose the verdict that the explanation concludes: '
+                                             'if the explanation says the code is correct, the verdict is wrong_expectation.' if reasoned else '')
+        messages = [{'role': 'system', 'content': prompt}, {'role': 'user', 'content': json.dumps(payload)}]
         try:
-            result = model_call(Triage, messages, 240 - (monotonic() - started) // 4, num_predict=4096, role='triage_model')
+            result = model_call(ReasonedTriage if reasoned else Triage, messages, max(60, 240 - (monotonic() - started) // 4), num_predict=4096, role='triage_model')
         except (ValueError, KeyError, TypeError):
             result = Triage(items=[])
         known = {f['test'] for f in group}
