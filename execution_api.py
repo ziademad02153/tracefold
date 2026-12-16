@@ -220,7 +220,9 @@ def create_execution_router(service, connected, jobs=None):
 
     @router.post('/profiles/{key}/unlock')
     def unlock(key:str):
-        profile(key)
+        item=profile(key)
+        if any(job.get('subject') in (key,*[s['id'] for s in service.list_suites(item['repo']) if s.get('origin_profile_id')==key]) for job in jobs.list(item['repo'])):
+            raise HTTPException(409,'An operation for this project is still running. Stop it first, or wait for it to finish.')
         return perform(lambda:service.unlock_profile(key))
 
     return router

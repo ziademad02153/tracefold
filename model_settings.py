@@ -38,6 +38,19 @@ def model(role):
     return _saved().get(role) or os.getenv(ENVIRONMENT[role]) or DEFAULTS[role]
 
 
+def reachable(timeout=3):
+    """Whether the model server accepts connections, checked in a few seconds. Optional AI steps are skipped when it does
+    not, instead of waiting for a long request to time out."""
+    import socket
+    from urllib.parse import urlsplit
+    address = urlsplit(base_url())
+    try:
+        with socket.create_connection((address.hostname, address.port or (443 if address.scheme == 'https' else 80)), timeout=timeout):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
 def available(timeout=8):
     with build_opener(ProxyHandler({})).open(Request(base_url() + '/api/tags'), timeout=timeout) as response:
         data = json.loads(response.read(2_000_000))

@@ -1,3 +1,4 @@
+import base64
 import unittest
 import json
 import os
@@ -10,7 +11,7 @@ import time
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 from fastapi import HTTPException
-from sqlalchemy import Column, JSON, MetaData, String, Table, create_engine, select, update, event
+from sqlalchemy import Column, JSON, MetaData, String, Table, create_engine, update, event
 
 from project_management import DeleteProject, ProjectManagement, WorkspaceWriteGate
 
@@ -157,7 +158,20 @@ class ProjectManagementHTTPTests(unittest.TestCase):
                 else:
                     self.fail('Isolated application did not become ready')
                 repo = 'tracefold-demo/retry-service'
+                # A page on another site cannot change anything, and another host name (DNS rebinding) is refused.
+                for headers in ({'Origin': 'https://attacker.example'}, {'Host': 'attacker.example'}):
+                    foreign = Request(base+'/api/projects', data=json.dumps({'repo': repo}).encode(),
+                                      headers={'Content-Type': 'application/json', **headers})
+                    with self.assertRaises(HTTPError) as failure:
+                        urlopen(foreign, timeout=5)
+                    self.assertEqual(failure.exception.code, 403)
+                    failure.exception.close()
+                self.assertEqual(request('/api/projects'), [])
                 request('/api/projects', {'repo': repo})
+                spec = base64.b64encode('REQ-1 Retries shall stop after 3 attempts.'.encode()).decode()
+                document = request('/api/requirements', {'repo': repo, 'name': 'spec.txt', 'content_base64': spec})
+                self.assertEqual([r['id'] for r in document['rules']], ['REQ-1'])
+                self.assertEqual(request('/api/requirements/trace?repo='+repo)['accepted'], 0)
                 # Case-insensitive reconnect succeeds without a real GitHub call.
                 self.assertEqual(request('/api/projects', {'repo': repo.upper()})['name'], repo)
                 self.assertEqual(len(request('/api/projects')), 1)
@@ -174,6 +188,8 @@ class ProjectManagementHTTPTests(unittest.TestCase):
                     request('/api/projects/deletion-preview?repo='+repo)
                 self.assertEqual(failure.exception.code, 404)
                 failure.exception.close()
+                request('/api/projects', {'repo': repo})
+                self.assertEqual(request('/api/requirements?repo='+repo), [])  # deleted with the project
             finally:
                 if os.name == 'nt':
                     # Windows venv launchers may have a child interpreter. Stop

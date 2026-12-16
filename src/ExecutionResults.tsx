@@ -44,7 +44,19 @@ export function ExecutionResults({profile,runId}:{profile:ExecutionProfile;runId
     const [path,name]=[id.split('::')[0],id.split('::').pop()||'']
     const file=suiteFiles?.files.find(f=>path.endsWith(f.path)||f.path.endsWith(path))
     if(!file)return ''
-    const lines=file.content.split('\n');const start=lines.findIndex(l=>l.startsWith('def '+name+'(')||l.startsWith('async def '+name+'('))
+    const lines=file.content.split('\n')
+    if(!file.path.endsWith('.py')){
+      // C/C++: a Unity function `void test_x(void) {` or a GoogleTest `TEST(Suite, x) {`, up to its closing brace.
+      const esc=(t:string)=>t.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')
+      const [suiteName,caseName]=name.includes('.')?name.split('.',2):['[^,]+',name]
+      const head=new RegExp('^\\s*(?:void\\s+'+esc(name)+'\\s*\\(|TEST(?:_F|_P)?\\s*\\(\\s*'+(name.includes('.')?esc(suiteName):suiteName)+'\\s*,\\s*'+esc(caseName)+'\\s*\\))')
+      const first=lines.findIndex(l=>head.test(l))
+      if(first<0)return ''
+      let depth=0,seen=false,last=first
+      for(let i=first;i<lines.length;i++){for(const c of lines[i]){if(c==='{'){depth++;seen=true}else if(c==='}')depth--}last=i;if(seen&&depth<=0)break}
+      return lines.slice(first,last+1).join('\n')
+    }
+    const start=lines.findIndex(l=>l.startsWith('def '+name+'(')||l.startsWith('async def '+name+'('))
     if(start<0)return ''
     let end=start+1;while(end<lines.length&&(lines[end].startsWith(' ')||lines[end].startsWith('\t')||!lines[end].trim()))end++
     const imports=lines.filter(l=>/^(from|import) /.test(l)).join('\n')
@@ -57,7 +69,7 @@ export function ExecutionResults({profile,runId}:{profile:ExecutionProfile;runId
     return [`An automated test of my project "${profile.repo.replace(/^local\//,'')}" fails.`,'',
       `Expected behaviour: ${expected}`,`What happened: ${shortReason(test.detail)}`,
       verdict?`Independent assessment: ${verdict.verdict==='code_bug'?'likely a bug in the code':verdict.verdict==='wrong_expectation'?'likely a wrong test expectation':'unclear'} — ${verdict.explanation}`:'',
-      '',source?'The test:\n```python\n'+source+'\n```':'','',
+      '',source?'The test:\n```'+(test.id.split('::')[0].endsWith('.py')?'python':test.id.split('::')[0].endsWith('.c')?'c':'cpp')+'\n'+source+'\n```':'','',
       'Full error output:\n```\n'+(test.detail||'').slice(-3000)+'\n```','',
       'Please fix the product code so this behaviour works, without changing the test. If the expected behaviour itself is wrong for this project, explain why instead of changing code.'].filter((l,i,a)=>l!==''||a[i-1]!=='').join('\n')
   }

@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from uuid import uuid4
 
 from execution_core.contracts import ProviderError, identity
@@ -127,11 +128,17 @@ def prepare(snapshot, config, policy, root):
                     'packages': sorted(f"{p['name']}=={p['version']}" for p in packages), 'requested': requirements,
                     'build_generated_files': generated, 'pytest_plugins': pytest_plugins}
         (staging / 'tracefold-environment.json').write_text(json.dumps(manifest, indent=2), encoding='utf-8')
-        try:
-            staging.rename(venv)
-        except OSError:
-            if not marker.is_file():  # another preparation finished first; otherwise a real failure
-                raise
+        for attempt in range(8):
+            try:
+                staging.rename(venv)
+                break
+            except OSError:
+                if marker.is_file():  # another preparation finished first
+                    break
+                if attempt == 7:
+                    raise
+                # On Windows a virus scanner or the search indexer briefly holds files that were just written.
+                time.sleep(0.25 * (attempt + 1))
         return _ready(snapshot, config, venv, manifest, '\n'.join(log)[-30000:])
     except subprocess.TimeoutExpired as failure:
         raise ProviderError('Environment preparation exceeded its time limit.') from failure

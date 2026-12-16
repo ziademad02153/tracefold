@@ -2,7 +2,6 @@
 
 The harness tests build and run real code in the tracefold-cpp image and are skipped when Docker or the image is missing.
 """
-import json
 import shutil
 import subprocess
 import tempfile
@@ -278,12 +277,12 @@ class HarnessPrototypeTests(unittest.TestCase):
 
 def image_available():
     try:
-        return subprocess.run(['docker', 'image', 'inspect', 'tracefold-cpp:1'], capture_output=True, timeout=20).returncode == 0
+        return subprocess.run(['docker', 'image', 'inspect', 'tracefold-cpp:2'], capture_output=True, timeout=20).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
 
-@unittest.skipUnless(image_available(), 'Docker image tracefold-cpp:1 is not available')
+@unittest.skipUnless(image_available(), 'Docker image tracefold-cpp:2 is not available')
 class HarnessRunTests(unittest.TestCase):
     """Builds a register-level module with automatic fakes and runs Unity tests with memory checking."""
 

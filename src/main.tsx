@@ -15,6 +15,7 @@ const providerViews = {'python-pytest': {label:'Python / pytest', Editor:PythonE
   'c-host': {label:'C / C++ firmware', Editor:CppEnvironmentForm, defaults:cppDefaults,supportsGeneration:true,GenerationOptions:PythonGenerationOptions}}
 import { ProjectHome, ProjectNavigation } from './ProjectHome'
 import { ProjectRuns } from './ProjectRuns'
+import { Requirements } from './Requirements'
 import {ProjectGeneratedTests} from './ProjectGeneratedTests'
 import {StatusBadge} from './executionUi'
 import {ProjectActions} from './ProjectActions'
@@ -49,8 +50,8 @@ function App() {
   const aliases:Record<string,string> = {'results':'runs','repository-tests':'tests','pulls':'ai-review'}
   const page = rawPage === '' ? 'projects' : aliases[rawPage] || rawPage
   let project = ''
-  let invalidRoute = !['projects','connect','project','history','report','testing','generated','test-session','ai-review','runs','tests','execution'].includes(page)
-  if (page === 'project' || page === 'history' || page === 'testing' || page === 'generated' || page === 'ai-review' || page === 'runs' || page === 'tests') {
+  let invalidRoute = !['projects','connect','project','history','report','testing','generated','test-session','ai-review','runs','tests','execution','requirements'].includes(page)
+  if (page === 'project' || page === 'history' || page === 'testing' || page === 'generated' || page === 'ai-review' || page === 'runs' || page === 'tests' || page === 'requirements') {
     try { project = decodeURIComponent(id) } catch { invalidRoute = true }
     if (!project) invalidRoute = true
   }
@@ -178,7 +179,7 @@ function App() {
   // Project pages carry their own header (name, actions, tabs); the generic page title is kept only for screen readers.
   const projectPage = !invalidRoute && ['project','runs','execution','tests','generated','ai-review','history','test-session','report'].includes(page)
   const title = (page === 'tests'||page === 'generated') ? 'Tests' : page === 'execution' ? (focusRunId==='generate'?'Review tests':focusRunId?'Run results':'Test setup') : page === 'testing' ? 'Focused file testing' : page === 'test-session' ? 'Test suite and evidence' : page === 'connect' ? 'Add a project' :
-    page === 'history' ? 'Saved code reviews' : page === 'ai-review' ? 'Pull request review' : page === 'project' ? 'Project' : page === 'runs' ? 'Run history' : page === 'report' ? 'AI review report' : 'Projects'
+    page === 'history' ? 'Saved code reviews' : page === 'ai-review' ? 'Pull request review' : page === 'project' ? 'Project' : page === 'runs' ? 'Run history' : page === 'requirements' ? 'Requirements' : page === 'report' ? 'AI review report' : 'Projects'
 
   return <>
     <a className="skip-link" href="#main-content" onClick={event => { event.preventDefault(); document.getElementById("main-content")?.focus() }}>Skip to content</a>
@@ -250,6 +251,7 @@ function App() {
       })}
       {!invalidRoute && page==='project' && <ProjectHome key={project} repo={project}/>}
       {!invalidRoute && page==='runs' && <ProjectRuns key={project} repo={project}/>}
+      {!invalidRoute && page==='requirements' && <Requirements key={project} repo={project}/>}
       {page === 'history' && !invalidRoute && <>
         <div className="row section"><h2>{project}</h2><a className="button secondary" href={'#ai-review/'+encodeURIComponent(project)}>Review another pull request →</a></div>
         {!loading && !error && saved.length === 0 && <p>No saved reports yet. Select a pull request to create your first report.</p>}

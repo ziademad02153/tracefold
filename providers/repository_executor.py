@@ -158,11 +158,9 @@ if __name__ == '__main__':
     if mode.startswith('collect'):
         args += ['--collect-only','-q']
     else:
-        try:
-            import pytest_cov
+        import importlib.util
+        if importlib.util.find_spec('pytest_cov') is not None:  # coverage only when the plugin is installed
             args += ['-p', 'pytest_cov', f'--cov={component}', f'--cov-report=json:{cov_json}']
-        except Exception:
-            pass
     code=pytest.main(args,plugins=[evidence])
     result=evidence.result(code)
     if cov_json.is_file():

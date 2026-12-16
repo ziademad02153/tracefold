@@ -9,7 +9,7 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 npm.cmd ci
 docker build -t tracefold-pytest:1 runner
-docker build -t tracefold-cpp:1 runner/cpp
+docker build -t tracefold-cpp:2 runner/cpp
 ```
 
 The second image is for C/C++ firmware (gcc/g++, gdb, gcov, cppcheck, Unity, GoogleTest, fff, AVR headers). Tracefold builds it on first use if it is missing; building it ahead saves a few minutes on the first firmware run.

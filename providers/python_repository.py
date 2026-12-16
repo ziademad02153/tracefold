@@ -522,13 +522,16 @@ class PythonRepositoryProvider:
 
     def _docker_available(self):
         try:
-            code, _ = command(['docker', 'info'], seconds=3)
+            code, _ = command(['docker', 'info', '--format', '{{.ServerVersion}}'], seconds=10)
             return code == 0
         except Exception:
             return False
 
     def _base(self):
-        code,output=command(['docker','info'],seconds=6)
+        try:
+            code,output=command(['docker','info','--format','{{.ServerVersion}}'],seconds=25)
+        except ProviderError as failure:
+            raise ProviderError('Docker Desktop is not answering (it may still be starting). Wait until it shows "Engine running", then retry.') from failure
         if code!=0:
             raise ProviderError('Docker Desktop is not running on your machine. Please open Docker Desktop from the Windows Start menu to enable container testing.')
         code,output=command(['docker','image','inspect','--format','{{.Id}}',BOOTSTRAP],seconds=12)

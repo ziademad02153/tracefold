@@ -47,12 +47,12 @@ export function RepositoryExecution({repo,profileId,views,focusRunId,focusSuiteI
       <div style={{display:'flex',gap:'8px'}}>
         <button className="button secondary" disabled={loading} onClick={()=>setVersion(v=>v+1)}>Retry</button>
         {profileId&&<button className="button secondary" onClick={()=>void action('Unlocking environment',async()=>{
-          await api('executions/profiles/'+profileId+'/unlock',{},'POST').catch(()=>null);
-          setVersion(v=>v+1);
+          // A refusal (an operation is still running) is shown instead of being hidden.
+          try{await api('executions/profiles/'+profileId+'/unlock',{},'POST')}finally{setVersion(v=>v+1)}
         })}>Unlock environment</button>}
       </div>
     </div>}
-    {progress&&<p className="progress" role="status">{progress}… Controls are locked for this environment. Leaving this page does not stop the operation; reopen it to check progress. Stopping a running operation is not available in this local version.</p>}
+    {progress&&<p className="progress" role="status">{progress}… Controls are locked for this environment. Leaving this page does not stop the operation; reopen it to check progress.</p>}
     {!loading&&!profile&&repo&&<>
       <section className="workflow-intro"><p className="eyebrow">Establish the baseline</p><h2>Prepare the project. Run its existing tests.</h2><p>Choose a revision and component. Review the detected configuration before the isolated environment is built.</p><p className="support-note">Available execution profile: {providers.map(p=>views[p.id]?.label||p.id).join(', ')||'not available — retry loading'}. Repository connection does not imply support for every language.</p></section>
       {template.current&&<p className="notice">Changing configuration creates a new saved setup. Earlier results and the original setup remain unchanged. <a href={'#execution/'+template.current.id}>Cancel configuration change →</a></p>}

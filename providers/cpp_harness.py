@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 UNITY = Path('/opt/tracefold/unity')
@@ -284,6 +285,27 @@ ARDUINO_H = r'''
 #include "tracefold_host.h"
 #ifndef ARDUINO
 #define ARDUINO 10819
+#endif
+#if defined(ARDUINO_ARCH_AVR) && __has_include(<avr/io.h>)
+/* AVR boards: the chip's registers (backed by memory) and interrupt switches, as the real Arduino.h provides. */
+#include <avr/io.h>
+#include <avr/interrupt.h>
+#endif
+#if (defined(ESP32) || defined(ARDUINO_ARCH_ESP32)) && !defined(ESP_IDF_VERSION_VAL)
+/* The ESP32 Arduino core (3.x, built on ESP-IDF 5.1) brings the IDF version macros into every sketch. */
+#define ESP_IDF_VERSION_VAL(major, minor, patch) (((major) << 16) | ((minor) << 8) | (patch))
+#define ESP_IDF_VERSION ESP_IDF_VERSION_VAL(5, 1, 0)
+#endif
+#ifndef NUM_DIGITAL_PINS
+#define NUM_DIGITAL_PINS 40
+#endif
+#ifndef NUM_ANALOG_INPUTS
+#define NUM_ANALOG_INPUTS 12
+#endif
+#ifndef NOT_A_PIN
+#define NOT_A_PIN 0
+#define NOT_A_PORT 0
+#define NOT_AN_INTERRUPT -1
 #endif
 typedef uint8_t byte;
 typedef bool boolean;
@@ -989,6 +1011,13 @@ def write_shims(job):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content)
         (WORK / 'support' / 'tf_avr.c').write_text(AVR_C)
+    if family == 'arduino' and arduino_avr(job):
+        # An Arduino board with an AVR chip (Uno, Leonardo, Mega...): sketches and libraries also use its registers.
+        for name, content in AVR_FILES.items():
+            target = SHIM / 'family' / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+        (WORK / 'support' / 'tf_avr.c').write_text(AVR_C)
     if family == 'arduino':
         (SHIM / 'family' / 'Arduino.h').write_text(ARDUINO_H)
         (SHIM / 'tf_arduino_first.h').write_text('#ifdef __cplusplus\n#include "Arduino.h"\n#endif\n')
@@ -1006,6 +1035,10 @@ def write_shims(job):
         target = SHIM / 'project' / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content)
+
+
+def arduino_avr(job):
+    return any(d.startswith('__AVR_') for d in job.get('defines', []))
 
 
 CMSIS_NAMES = ('cmsis_compiler.h', 'cmsis_gcc.h', 'cmsis_armcc.h', 'cmsis_armclang.h', 'cmsis_armclang_ltm.h', 'cmsis_iccarm.h')
@@ -1043,8 +1076,15 @@ def include_flags(job, module_dir=None):
     if job.get('family') == 'avr':
         # Only <avr/...> and <util/...> come from the AVR C library; the standard headers stay the host's.
         flags.append('-idirafter/usr/lib/avr/include')
+    if job.get('family') == 'avr' or (job.get('family') == 'arduino' and arduino_avr(job)):
+        # AVR address-space keywords (data kept in flash): on the PC all data is in ordinary memory.
+        flags += ['-D__flash=', '-D__memx=']
     flags += ['-D' + d for d in job.get('defines', [])]
+    if job.get('family') == 'arduino' and arduino_avr(job):
+        flags.append('-idirafter/usr/lib/avr/include')
     flags += ['-include', str(SHIM / 'tracefold_host.h')]
+    if (SHIM / 'project' / 'tf_kconfig.h').exists():
+        flags += ['-include', str(SHIM / 'project' / 'tf_kconfig.h')]
     if job.get('family') == 'arduino':
         # The Arduino build brings Arduino.h into every C++ file through the framework headers, so project headers
         # may use String or F() without including it themselves.
@@ -1065,6 +1105,11 @@ def compiler(path, job):
 SAN_FLAGS = ['-fsanitize=address,undefined', '-fno-sanitize=alignment', '-fno-sanitize-recover=address']
 # Position-dependent binaries: with PIE, GCC 12's memory checker can loop forever on newer kernels' address randomization.
 BASE_FLAGS = ['-g', '-O0', '-w', '-fno-omit-frame-pointer', '-fno-common', '-fno-pie']
+
+
+def base_flags(job):
+    """Compiler flags for every build. With word_size 32, int, long and pointers have 4 bytes as on a 32-bit chip."""
+    return BASE_FLAGS + (['-m32'] if int(job.get('word_size', 64)) == 32 else [])
 
 
 def tail(text, n=4000):
@@ -1092,14 +1137,15 @@ def split_params(params):
 
 def prototypes(source, job, module_dir):
     """Every function prototype visible in a C translation unit, via gcc -aux-info."""
-    aux = WORK / 'aux.txt'
-    if aux.exists():
-        aux.unlink()
-    sh(['gcc', '-std=' + job.get('c_std', 'gnu11'), *BASE_FLAGS, *include_flags(job, module_dir), '-aux-info', str(aux), '-fsyntax-only', str(source)])
+    # One file per call: files are checked in parallel, and a shared file would mix their declarations.
+    aux = WORK / f'aux-{uuid.uuid4().hex}.txt'
+    sh(['gcc', '-std=' + job.get('c_std', 'gnu11'), *base_flags(job), *include_flags(job, module_dir), '-aux-info', str(aux), '-fsyntax-only', str(source)])
     found = {}
     if not aux.exists():
         return found
-    for line in aux.read_text(errors='replace').splitlines():
+    text = aux.read_text(errors='replace')
+    aux.unlink()
+    for line in text.splitlines():
         line = re.sub(r'/\*.*?\*/', '', line).strip().rstrip(';').strip()
         if not line or '(' not in line or line.startswith('static'):
             continue
@@ -1400,6 +1446,10 @@ def module_includes(source):
 
 class Unit:
     def __init__(self, job, spec, index, variant):
+        if 'defines' in spec:
+            # The module belongs to one of several firmware projects in the folder: its own chip settings and headers.
+            job = dict(job, defines=spec['defines'], include_dirs=spec.get('include_dirs', job.get('include_dirs', [])),
+                       vendor_include_dirs=spec.get('vendor_include_dirs', job.get('vendor_include_dirs', [])))
         self.job, self.spec = job, spec
         self.root = Path(job['root'])
         self.module = spec['module']
@@ -1420,7 +1470,7 @@ class Unit:
             converted.write_text('#include <Arduino.h>\n' + self.source.read_text(errors='replace'))
             self.source = converted
         self.cxx = is_cxx(self.source) or any(is_cxx(t['path']) for t in spec.get('tests', []))
-        self.flags = BASE_FLAGS + (SAN_FLAGS if variant == 'checked' else []) + (['--coverage'] if job.get('coverage', True) else [])
+        self.flags = base_flags(job) + (SAN_FLAGS if variant == 'checked' else []) + (['--coverage'] if job.get('coverage', True) else [])
         self.log = []
         self.companion_objects = []
         self.cxx_objects = []
@@ -1439,7 +1489,7 @@ class Unit:
     def all_missing_headers(self):
         """Every header the module (and the headers it reaches) includes but nobody has, found in one pass: the compiler
         stops at the first missing header, while -MM -MG lists them all as dependencies and carries on."""
-        args = compiler(self.source, self.job) + BASE_FLAGS + include_flags(self.job, self.module_dir) + ['-MM', '-MG', '-w', str(self.source)]
+        args = compiler(self.source, self.job) + base_flags(self.job) + include_flags(self.job, self.module_dir) + ['-MM', '-MG', '-w', str(self.source)]
         code, out, _ = sh(args, timeout=120)
         names = set()
         for token in out.replace('\\\n', ' ').split()[1:]:
@@ -1449,9 +1499,46 @@ class Unit:
                 names.add(token)
         return names
 
+    def direct_includes(self):
+        """The module's #include lines that its build really uses. An include inside an #if that is false for this chip or
+        board is left out, so the fakes file does not pull in another chip's headers. Found with the preprocessor under the
+        module's own settings; if that fails, every #include line is kept."""
+        if getattr(self, '_direct_includes', None) is not None:
+            return self._direct_includes
+        lines = module_includes(self.source)
+        args = compiler(self.source, self.job) + base_flags(self.job) + include_flags(self.job, self.module_dir) + ['-E', '-w', str(self.source)]
+        code, out, _ = sh(args, timeout=120)
+        if code != 0:
+            self._direct_includes = lines
+            return lines
+        main, stack, entered = None, [], []
+        for marker in re.finditer(r'^#\s+\d+\s+"([^"]*)"((?:\s+\d)*)\s*$', out, re.M):
+            name, flags = marker.group(1), marker.group(2).split()
+            if main is None:
+                main, stack = name, [name]
+            elif '1' in flags:  # entering a header from the file on top of the stack
+                if stack and stack[-1] == main:
+                    entered.append(name)
+                stack.append(name)
+            elif '2' in flags:  # returning to an including file
+                while len(stack) > 1 and stack[-1] != name:
+                    stack.pop()
+                stack[-1:] = [name]
+            else:
+                stack[-1:] = [name]
+        used = []
+        for line in lines:
+            target = re.match(r'#\s*include\s*[<"]([^>"]+)[>"]', line).group(1)
+            if any(path == target or path.endswith('/' + target.lstrip('./')) for path in entered):
+                used.append(line)
+        self._direct_includes = used
+        return used
+
     def link(self, objects, output):
         linker = 'g++' if self.cxx else 'gcc'
         libs = ['-lgtest', '-lgmock', '-pthread'] if self.uses_gtest else []
+        if libs and int(self.job.get('word_size', 64)) == 32:
+            libs = ['-L/opt/tracefold/gtest32'] + libs  # GoogleTest built for 32-bit
         code, out, _ = sh([linker, *self.flags, '-no-pie', '-o', str(output), *map(str, objects), *libs, '-lm'], timeout=180)
         return code == 0, out
 
@@ -1494,7 +1581,7 @@ class Unit:
         real = self.data_companions(list(variables))
         typedefs, decls, defs, unresolved = fake_declarations(functions, protos)
         unresolved += [n for n in others if n not in variables]
-        includes = module_includes(self.root / self.module)
+        includes = self.direct_includes()
         (self.dir / 'tf_cxx_fakes.h').write_text(CXX_FAKES_H)
         methods = []
         if self.source.suffix not in C_EXT:
@@ -1689,7 +1776,7 @@ class Unit:
                 wanted = [n for n in sorted(set(UNDEFINED.findall(out))) if '(' in n and n not in self.cxx_methods]
                 if wanted:
                     test_includes = [l for l in module_includes(path) if 'tf_fakes' not in l and 'unity' not in l]
-                    methods = self.cxx_fakes(self.cxx_methods + wanted, module_includes(self.root / self.module) + test_includes)
+                    methods = self.cxx_fakes(self.cxx_methods + wanted, self.direct_includes() + test_includes)
                     if set(methods) > set(self.cxx_methods):
                         self.cxx_methods = methods
                         objects = [o for o in objects if o.name != 'tf_cxx_fakes.o'] + self.cxx_objects
@@ -1882,7 +1969,7 @@ def run_unit(job, spec, index):
 def probe_unit(job, spec, index):
     """Can the module be built on the host, and what does it need from outside itself?"""
     unit = Unit(job, {**spec, 'tests': []}, index, 'plain')
-    unit.flags = BASE_FLAGS
+    unit.flags = base_flags(unit.job)
     support = unit.support_objects()
     module_obj = unit.dir / 'module.o'
     ok, out = unit.compile(unit.source, module_obj)
@@ -1893,18 +1980,19 @@ def probe_unit(job, spec, index):
         return {'module': spec['module'], 'ok': False, 'log': tail(out, 6000), 'missing_headers': sorted(missing)}
     externals, _ = unit.externals(module_obj, support)
     fakes = unit.make_fakes(externals)
-    code, text, _ = sh(['gcc' if not unit.cxx else 'g++', '-c', '-w', '-I' + str(FFF), '-I' + str(unit.dir), *include_flags(job, unit.module_dir),
+    code, text, _ = sh(['gcc' if not unit.cxx else 'g++', '-c', *base_flags(unit.job), '-I' + str(FFF), '-I' + str(unit.dir), *include_flags(unit.job, unit.module_dir),
                         *([] if not unit.cxx else ['-x', 'c++']), str(fakes['source']), '-o', str(unit.dir / 'f.o')])
     return {'module': spec['module'], 'ok': code == 0, 'fakes': fakes_public(fakes), 'fakes_header': (unit.dir / 'tf_fakes.h').read_text(),
             'log': '' if code == 0 else tail(text, 4000)}
 
 
 def mutate(job):
-    """Run the tests once per planted bug; a bug is caught if a test that passed now fails or the build breaks."""
-    results = []
+    """Run the tests once per planted bug; a bug is caught if a test that passed now fails or the build breaks.
+    Each planted bug builds in its own folder, so several run at the same time (like the build check)."""
+    from concurrent.futures import ThreadPoolExecutor
     base_select = job.get('passing') or {}
-    for index, mutant in enumerate(job.get('mutants', [])):
-        WORK_U = WORK / f'm{index}'
+
+    def one(index, mutant):
         sub = dict(job, mutation=mutant, memory_check=False, coverage=False)
         spec = next(s for s in job['units'] if s['module'] == mutant['path'])
         spec = dict(spec, select=base_select.get(mutant['path']))
@@ -1914,8 +2002,12 @@ def mutate(job):
         except BuildError as failure:
             outcome = {'build': {'ok': False, 'log': str(failure)}, 'tests': []}
         caught = (not outcome['build'].get('ok')) or any(t['status'] != 'passed' for t in outcome['tests'])
-        results.append({'id': mutant['id'], 'caught': caught, 'seconds': round(time.monotonic() - started, 2)})
         shutil.rmtree(WORK / f'u{1000 + index}', ignore_errors=True)
+        return {'id': mutant['id'], 'caught': caught, 'seconds': round(time.monotonic() - started, 2)}
+
+    mutants = job.get('mutants', [])
+    with ThreadPoolExecutor(max_workers=max(1, int(job.get('workers', 1)))) as pool:
+        results = list(pool.map(lambda pair: one(*pair), enumerate(mutants)))
     return {'mutants': results}
 
 
@@ -2042,7 +2134,7 @@ def trace(job):
     """Line-by-line record of what failing tests really executed, with variable values (for the failure judge)."""
     spec = job['units'][0]
     unit = Unit(dict(job, coverage=False), spec, 0, 'plain')
-    unit.flags = BASE_FLAGS + ['-fno-inline']
+    unit.flags = base_flags(unit.job) + ['-fno-inline']
     report = unit.build()
     script = WORK / 'trace.py'
     script.write_text(GDB_TRACE)
@@ -2148,6 +2240,7 @@ def analyze(job):
     root = Path(job['root'])
     files = [str(root / s['module']) for s in job['units']]
     code, out, _ = sh(['cppcheck', '--enable=warning,performance,portability', '--inline-suppr', '--quiet',
+                       *(['--platform=unix32'] if int(job.get('word_size', 64)) == 32 else []),
                        '--template={file}|{line}|{severity}|{id}|{message}', *include_flags(job), *files], timeout=300)
     findings = []
     for line in out.splitlines():

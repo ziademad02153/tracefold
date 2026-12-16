@@ -15,8 +15,9 @@ def now():
 
 
 class ExecutionService:
-    def __init__(self, engine, providers, snapshots, policy=None):
+    def __init__(self, engine, providers, snapshots, policy=None, export_root=None):
         self.engine, self.providers, self.snapshots = engine, providers, snapshots
+        self.export_root = export_root  # where approved tests of GitHub projects are exported to
         self.policy = policy or Policy()
         metadata = MetaData()
         self.profiles = Table("execution_profiles", metadata,
@@ -358,12 +359,18 @@ class ExecutionService:
             connection.execute(update(self.profiles).where(self.profiles.c.id == profile_id, self.profiles.c.token == token).values(
                 state="ready" if environment else "blocked", payload={**row.payload, "environment": environment, "error": error}))
         previous = row.payload.get("environment")
-        if previous and previous.get("id") != (environment or {}).get("id"):
+        if previous and previous.get("id") != (environment or {}).get("id") and not self._environment_in_use(previous.get("id"), profile_id):
             try:
                 getattr(self._provider_for(profile), "release_environment", lambda _: None)(previous)
             except Exception:
                 pass  # cleanup must never fail a preparation
         return self.get(profile_id)
+
+    def _environment_in_use(self, environment_id, except_profile):
+        """Identical inputs can give two profiles the same environment (one image ID); it is released only when unused."""
+        with self.engine.connect() as connection:
+            rows = connection.execute(select(self.profiles.c.id, self.profiles.c.payload).where(self.profiles.c.id != except_profile)).all()
+        return any((row.payload.get("environment") or {}).get("id") == environment_id for row in rows)
 
     def run(self, profile_id, profile_hash, suite_id=None, suite_hash=None):
         if bool(suite_id)!=bool(suite_hash):
@@ -468,168 +475,171 @@ class ExecutionService:
         return {**self.get(profile_id), "draft_suite_id": suite["id"]}
 
     def unlock_profile(self, profile_id):
+        """Release a profile that an interrupted operation left marked busy. The caller checks that no job of this
+        project is still active; the new token makes any late write from the interrupted operation a no-op."""
         with self.engine.begin() as connection:
-            connection.execute(update(self.profiles).where(self.profiles.c.id == profile_id).values(state="ready"))
+            row = connection.execute(select(self.profiles).where(self.profiles.c.id == profile_id)).first()
+            if row is None:
+                raise ProviderError("Execution profile was not found.")
+            if row.state not in ("preparing", "running", "generating"):
+                return self.get(profile_id)
+            connection.execute(update(self.profiles).where(self.profiles.c.id == profile_id, self.profiles.c.token == row.token).values(
+                state="ready" if row.payload.get("environment") else "draft", token=uuid4().hex,
+                payload={**row.payload, "error": "The previous operation was stopped. Saved results are unchanged; start it again."}))
         return self.get(profile_id)
 
-    def export_suite_local(self, suite_id: str, target_dir: str | None = None):
-        from pathlib import Path
-        suite = self.get_suite(suite_id)
-        files = suite.get("files", [])
-        if not files:
-            raise ProviderError("Suite contains no test files to export.")
-        
-        target_path = None
-        if target_dir and target_dir.strip():
-            target_path = Path(target_dir.strip()).resolve()
-        else:
-            if hasattr(self.snapshots, 'local_resolver') and self.snapshots.local_resolver:
-                local_cand = self.snapshots.local_resolver(suite['repo'])
-                if local_cand and Path(local_cand).is_dir():
-                    target_path = Path(local_cand)
-            if not target_path:
-                repo_name = suite["repo"].split("/")[-1]
-                candidates = [
-                    Path("E:/ziad-portfolio (1)/local-automation-Microwave-app"),
-                    Path(f"E:/{repo_name}"),
-                    Path(f"E:/Tracefold-data/exported/{suite['repo']}"),
-                ]
-                for c in candidates:
-                    if c.exists() and c.is_dir():
-                        target_path = c
-                        break
-            if not target_path:
-                target_path = Path(f"E:/Tracefold-data/exported/{suite['repo']}")
+    # ------------------------------------------------------------ export of approved tests
 
-        tests_dir = target_path / "tests" if target_path.name != "tests" else target_path
-        tests_dir.mkdir(parents=True, exist_ok=True)
-        
-        saved_files = []
-        for f in files:
-            file_name = Path(f["path"]).name
-            dest = tests_dir / file_name
-            dest.write_text(f["content"], encoding="utf-8")
-            saved_files.append(str(dest))
-            
-        return {
-            "success": True,
-            "target_dir": str(tests_dir),
-            "files": saved_files,
-            "message": f"Exported {len(saved_files)} test file(s) to {tests_dir}"
-        }
+    def _approved_for_export(self, suite_id):
+        suite = self.get_suite(suite_id)
+        if suite["state"] != "approved":
+            raise ProviderError("Only approved tests can be exported. Review and approve this test set first.")
+        if not suite.get("files"):
+            raise ProviderError("This test set contains no test files to export.")
+        root = suite.get("metadata", {}).get("component_root", ".") or "."
+        files = []
+        for f in suite["files"]:
+            path = f"{root}/{f['path']}" if root != "." else f["path"]
+            parts = path.split("/")
+            if (not path or path.startswith("/") or any(p in ("", ".", "..") or "\\" in p or ":" in p for p in parts)):
+                raise ProviderError(f"Test file path {f['path']!r} is not a plain project-relative path; nothing was exported.")
+            files.append((path, f["content"]))
+        return suite, files
+
+    def _last_result(self, suite):
+        with self.engine.connect() as connection:
+            rows = connection.execute(select(self.runs)).all()
+        runs = sorted((r.payload for r in rows if r.payload.get("suite_id") == suite["id"]), key=lambda p: p.get("completed_at") or "")
+        return runs[-1].get("summary") if runs else None
+
+    def export_suite_local(self, suite_id: str, target_dir: str | None = None):
+        """Write approved tests into the project folder (local projects) or a Tracefold export folder (GitHub projects).
+        A file that already exists with different content is never overwritten: the export stops before writing."""
+        from pathlib import Path
+        suite, files = self._approved_for_export(suite_id)
+        if target_dir and target_dir.strip():
+            target = Path(target_dir.strip())
+            if not target.is_absolute():
+                raise ProviderError("Choose a full folder path to export to.")
+        else:
+            resolver = getattr(self.snapshots, "local_resolver", None)
+            local = resolver(suite["repo"]) if resolver else None
+            if local and Path(local).is_dir():
+                target = Path(local)
+            elif self.export_root:
+                target = Path(self.export_root).joinpath(*suite["repo"].split("/"))
+            else:
+                raise ProviderError("No export folder is configured. Choose a folder to export to.")
+        target = target.resolve()
+        planned, conflicts, unchanged = [], [], []
+        for path, content in files:
+            destination = target.joinpath(*path.split("/")).resolve()
+            if not destination.is_relative_to(target):
+                raise ProviderError(f"{path} would be written outside the export folder; nothing was exported.")
+            if destination.exists():
+                try:
+                    same = destination.is_file() and destination.read_text(encoding="utf-8") == content
+                except (OSError, UnicodeDecodeError):
+                    same = False
+                (unchanged if same else conflicts).append(path)
+                continue
+            planned.append((destination, content))
+        if conflicts:
+            raise ProviderError("These files already exist with different content, so nothing was exported: " + ", ".join(conflicts[:10])
+                                + ". Move or rename them first, or export to another folder.")
+        written = []
+        try:
+            for destination, content in planned:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with open(destination, "x", encoding="utf-8", newline="\n") as handle:  # "x": never replace a file
+                    handle.write(content)
+                written.append(str(destination))
+        except OSError as failure:
+            raise ProviderError(f"Export stopped after {len(written)} file(s): {failure.strerror or failure}.") from failure
+        message = f"Exported {len(written)} test file(s) to {target}." + (f" {len(unchanged)} file(s) were already there unchanged." if unchanged else "")
+        return {"success": True, "target_dir": str(target), "files": written, "unchanged": unchanged, "message": message}
+
+    @staticmethod
+    def _github_call(method, url, token, body=None, seconds=20):
+        """One GitHub API call; failures become plain messages (status and GitHub's own reason)."""
+        import json
+        from urllib.error import HTTPError, URLError
+        from urllib.request import Request, urlopen
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "Tracefold-Export",
+                   "X-GitHub-Api-Version": "2022-11-28"}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        try:
+            with urlopen(Request(url, data=data, headers=headers, method=method), timeout=seconds) as response:  # noqa: S310 (fixed https host)
+                raw, code = response.read(5_000_000), response.status
+            return code, json.loads(raw) if raw else {}
+        except HTTPError as failure:
+            try:
+                reason = json.loads(failure.read(200_000) or b"{}").get("message", "")
+            except ValueError:
+                reason = ""
+            return failure.code, {"message": reason}
+        except (URLError, TimeoutError, OSError) as failure:
+            raise ProviderError("GitHub could not be reached. Check the network connection and retry.") from failure
 
     def export_suite_github(self, suite_id: str, token: str | None = None, branch_name: str | None = None):
+        """Open a pull request that adds the approved tests at their own paths on a new branch."""
         import base64
-        import json
         import os
-        from pathlib import Path
-        from urllib.request import Request, urlopen
-        from urllib.error import HTTPError
-        
-        suite = self.get_suite(suite_id)
-        files = suite.get("files", [])
-        if not files:
-            raise ProviderError("Suite contains no test files to export.")
-        
+        import re
+        from urllib.parse import quote
+        suite, files = self._approved_for_export(suite_id)
+        repo = suite["repo"]
+        if repo.startswith("local/") or not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo):
+            raise ProviderError("This project is a folder on this computer, not a GitHub repository. Export it to the folder instead.")
         gh_token = (token or "").strip() or os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
         if not gh_token:
-            raise ProviderError("GitHub token is required to create a branch and Pull Request. Provide a personal access token or export locally.")
-            
-        repo = suite["repo"]
-        headers = {
-            "Authorization": f"Bearer {gh_token}",
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "Tracefold-Export"
-        }
-        
-        req = Request(f"https://api.github.com/repos/{repo}", headers=headers)
-        try:
-            with urlopen(req, timeout=15) as resp:
-                repo_info = json.loads(resp.read().decode())
-        except HTTPError as e:
-            raise ProviderError(f"GitHub API error ({e.code}): Failed to access repository {repo}. Check token permissions.")
-            
-        default_branch = repo_info.get("default_branch", "main")
-        
-        req = Request(f"https://api.github.com/repos/{repo}/git/ref/heads/{default_branch}", headers=headers)
-        with urlopen(req, timeout=15) as resp:
-            ref_data = json.loads(resp.read().decode())
-        commit_sha = ref_data["object"]["sha"]
-        
-        branch = branch_name or f"tracefold/automated-tests-{suite_id[:8]}"
-        req_branch = Request(
-            f"https://api.github.com/repos/{repo}/git/refs",
-            data=json.dumps({"ref": f"refs/heads/{branch}", "sha": commit_sha}).encode(),
-            headers={**headers, "Content-Type": "application/json"}
-        )
-        try:
-            with urlopen(req_branch, timeout=15) as resp:
-                pass
-        except HTTPError as e:
-            if e.code != 422:
-                raise ProviderError(f"Failed to create branch {branch}: HTTP {e.code}")
-
-        for f in files:
-            file_path = "tests/test_tracefold_suite.py" if "test_tracefold_" in f["path"] else f"tests/{Path(f['path']).name}"
-            sha = None
-            try:
-                check_req = Request(f"https://api.github.com/repos/{repo}/contents/{file_path}?ref={branch}", headers=headers)
-                with urlopen(check_req, timeout=15) as resp:
-                    existing_data = json.loads(resp.read().decode())
-                    sha = existing_data.get("sha")
-            except HTTPError:
-                pass
-                
-            payload = {
-                "message": "test: add automated test suite generated and verified by Tracefold",
-                "content": base64.b64encode(f["content"].encode()).decode(),
-                "branch": branch
-            }
-            if sha:
-                payload["sha"] = sha
-                
-            put_req = Request(
-                f"https://api.github.com/repos/{repo}/contents/{file_path}",
-                data=json.dumps(payload).encode(),
-                headers={**headers, "Content-Type": "application/json"},
-                method="PUT"
-            )
-            with urlopen(put_req, timeout=15) as resp:
-                pass
-
-        pr_payload = {
-            "title": "test: add automated test suite verified by Tracefold (100% pass rate)",
-            "body": f"### Automated Tests by Tracefold\n\nThese tests were automatically generated and executed in an isolated Docker sandbox with a 100% pass rate.\n\n- Suite ID: `{suite_id}`\n- Files: `tests/test_tracefold_suite.py`\n\nReview and merge to incorporate verified unit and integration tests into your repository.",
-            "head": branch,
-            "base": default_branch
-        }
-        pr_req = Request(
-            f"https://api.github.com/repos/{repo}/pulls",
-            data=json.dumps(pr_payload).encode(),
-            headers={**headers, "Content-Type": "application/json"}
-        )
-        try:
-            with urlopen(pr_req, timeout=15) as resp:
-                pr_data = json.loads(resp.read().decode())
-        except HTTPError as e:
-            if e.code == 422:
-                search_req = Request(f"https://api.github.com/repos/{repo}/pulls?head={repo.split('/')[0]}:{branch}", headers=headers)
-                with urlopen(search_req, timeout=15) as resp:
-                    existing_prs = json.loads(resp.read().decode())
-                    if existing_prs:
-                        pr_data = existing_prs[0]
-                    else:
-                        raise ProviderError("A pull request for this branch already exists.")
-            else:
-                raise ProviderError(f"Failed to create Pull Request: HTTP {e.code}")
-
-        return {
-            "success": True,
-            "pr_url": pr_data.get("html_url"),
-            "pr_number": pr_data.get("number"),
-            "branch": branch,
-            "message": f"Successfully created Pull Request #{pr_data.get('number')} on GitHub!"
-        }
-
-
-
+            raise ProviderError("A GitHub token is required to create a branch and pull request. Provide a personal access token or export to a folder.")
+        branch = (branch_name or "").strip() or f"tracefold/tests-{suite_id[:8]}"
+        if not re.fullmatch(r"[A-Za-z0-9._/-]{1,120}", branch) or ".." in branch or branch.startswith(("/", "-")) or branch.endswith((".lock", "/")):
+            raise ProviderError("Use a branch name made of letters, digits, dots, dashes, underscores and slashes.")
+        api = f"https://api.github.com/repos/{repo}"
+        status, info = self._github_call("GET", api, gh_token)
+        if status != 200:
+            raise ProviderError(f"GitHub refused access to {repo} ({status}{': ' + info['message'] if info.get('message') else ''}). Check the token's repository permission.")
+        base = info.get("default_branch") or "main"
+        status, ref = self._github_call("GET", f"{api}/git/ref/heads/{quote(base, safe='/')}", gh_token)
+        if status != 200:
+            raise ProviderError(f"Could not read the {base} branch ({status}).")
+        status, created = self._github_call("POST", f"{api}/git/refs", gh_token, {"ref": f"refs/heads/{branch}", "sha": ref["object"]["sha"]})
+        if status not in (200, 201, 422):  # 422: the branch exists from an earlier export
+            raise ProviderError(f"Could not create branch {branch} ({status}{': ' + created['message'] if created.get('message') else ''}).")
+        for path, content in files:
+            url = f"{api}/contents/{quote(path, safe='/')}"
+            status, existing = self._github_call("GET", f"{url}?ref={quote(branch, safe='')}", gh_token)
+            payload = {"message": f"test: add {path} (approved in Tracefold)", "content": base64.b64encode(content.encode()).decode(), "branch": branch}
+            if status == 200:
+                if isinstance(existing, dict) and existing.get("sha") and base64.b64decode(existing.get("content", "") or "") == content.encode():
+                    continue
+                if not str(branch).startswith("tracefold/") or not isinstance(existing, dict):
+                    raise ProviderError(f"{path} already exists on branch {branch}; nothing more was changed. Use a new branch name.")
+                payload["sha"] = existing.get("sha")
+            status, answer = self._github_call("PUT", url, gh_token, payload)
+            if status not in (200, 201):
+                raise ProviderError(f"Could not add {path} ({status}{': ' + answer['message'] if answer.get('message') else ''}).")
+        summary = self._last_result(suite)
+        count = sum(len(re.findall(r"^\s*(?:def test_|TEST(?:_F)?\s*\(|void\s+test_)", content, re.M)) for _, content in files)
+        result_line = (f"Last run in Tracefold: {summary.get('passed', 0)} passed, {summary.get('failed', 0)} failed, "
+                       f"{summary.get('error', 0)} errors out of {summary.get('total', 0)}." if summary else "These tests have not been run in Tracefold yet.")
+        body = ("Tests generated with Tracefold and reviewed and approved by a person before export.\n\n"
+                f"- Test files: {len(files)} ({count} tests)\n- {result_line}\n\n"
+                + "\n".join(f"- `{path}`" for path, _ in files[:50])
+                + "\n\nRun them in your usual pipeline before merging.")
+        status, pr = self._github_call("POST", f"{api}/pulls", gh_token, {"title": f"test: add {count} approved tests", "body": body, "head": branch, "base": base})
+        if status == 422:
+            owner = repo.split("/")[0]
+            status, existing = self._github_call("GET", f"{api}/pulls?state=open&head={quote(owner + ':' + branch, safe='')}", gh_token)
+            if status != 200 or not existing:
+                raise ProviderError(f"GitHub did not open the pull request ({pr.get('message') or 'no changes to propose'}).")
+            pr = existing[0]
+        elif status not in (200, 201):
+            raise ProviderError(f"Could not open the pull request ({status}{': ' + pr['message'] if pr.get('message') else ''}).")
+        return {"success": True, "pr_url": pr.get("html_url"), "pr_number": pr.get("number"), "branch": branch,
+                "message": f"Pull request #{pr.get('number')} is open on GitHub."}

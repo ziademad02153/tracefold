@@ -401,3 +401,18 @@ h3 { font-size:18px; line-height:1.45; margin:0; overflow-wrap:anywhere; }
 /* Destructive action stays available but visually quiet, away from the primary "Open project". */
 .button.danger-link { color:#b91c1c; background:transparent; border:none; text-decoration:underline; padding:6px 4px; font-weight:500; }
 .button.danger-link:hover { color:#7f1d1d; }
+/* Requirements and traceability */
+.plain-list { list-style:none; padding:0; margin:0; }
+.plain-list li { margin:2px 0; }
+.requirement-review { margin-top:8px; }
+.requirement-review textarea, .requirement-review input, .requirement-review select { font:inherit; }
+.requirement-review tr.rule-rejected td { opacity:.55; }
+.status-badge.trace-passing { color:#15803d; background:#ecfdf3; border-color:#bbf7d0; }
+.status-badge.trace-failing { color:#b91c1c; background:#fef2f2; border-color:#fecaca; }
+.status-badge.trace-no-test, .status-badge.trace-not-run, .status-badge.trace-partly-run { color:#92400e; background:#fffbeb; border-color:#fde68a; }
+label.button.disabled { opacity:.6; pointer-events:none; }
+.requirements-page .section-heading > div:last-child { position:relative; }
+.requirements-page input[type=file].visually-hidden { left:0; top:0; margin:0; padding:0; border:0; }
+.requirement-review textarea { min-height:0; margin:0; padding:8px; }
+.requirement-review select, .requirement-review input { margin:0; }
+.test-types-note { flex-basis:100%; font-size:12px; color:var(--subtle); }

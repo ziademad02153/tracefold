@@ -10,7 +10,7 @@ from execution_core.contracts import Policy, ProviderError, Snapshot, report
 from execution_core.jobs import JobManager
 from providers import python_quality
 from providers.python_generation import review
-from providers.python_quality import remove_tests, self_check, test_side_failure
+from providers.python_quality import remove_tests, self_check, test_side_failure as side_failure
 
 CODE = '''from app.calc import add
 
@@ -32,11 +32,11 @@ def test_add_wrong_expectation():
 class ClassificationTests(unittest.TestCase):
     def test_crash_in_test_file_is_broken_but_assertion_is_a_disagreement(self):
         path = 'tests/test_tracefold_calc_ab12.py'
-        self.assertTrue(test_side_failure('failed', 'E TypeError: add() missing 1 required positional argument\n\ntests/test_tracefold_calc_ab12.py:9: TypeError', path))
-        self.assertFalse(test_side_failure('failed', 'E assert 4 == 5\n\ntests/test_tracefold_calc_ab12.py:13: AssertionError', path))
-        self.assertFalse(test_side_failure('failed', 'E Failed: DID NOT RAISE <class ValueError>\n\ntests/test_tracefold_calc_ab12.py:13: Failed', path))
-        self.assertFalse(test_side_failure('failed', 'E RuntimeError: door open\n\napp/calc.py:4: RuntimeError', path))
-        self.assertTrue(test_side_failure('error', 'fixture not found', path))
+        self.assertTrue(side_failure('failed', 'E TypeError: add() missing 1 required positional argument\n\ntests/test_tracefold_calc_ab12.py:9: TypeError', path))
+        self.assertFalse(side_failure('failed', 'E assert 4 == 5\n\ntests/test_tracefold_calc_ab12.py:13: AssertionError', path))
+        self.assertFalse(side_failure('failed', 'E Failed: DID NOT RAISE <class ValueError>\n\ntests/test_tracefold_calc_ab12.py:13: Failed', path))
+        self.assertFalse(side_failure('failed', 'E RuntimeError: door open\n\napp/calc.py:4: RuntimeError', path))
+        self.assertTrue(side_failure('error', 'fixture not found', path))
 
     def test_remove_tests_keeps_the_rest_of_the_file(self):
         result = remove_tests(CODE, {'test_add_broken'})

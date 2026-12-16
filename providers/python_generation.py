@@ -3,11 +3,8 @@ import ast
 import hashlib
 import json
 import keyword
-import os
 from pathlib import Path
 from time import monotonic
-from urllib.request import Request,ProxyHandler,build_opener
-from urllib.error import URLError
 
 from pydantic import BaseModel,ConfigDict,Field
 
@@ -207,7 +204,7 @@ def _source_entry(module,full):
 def validate_proposal(snapshot,config,proposal,key):
     from .python_repository import relative
     metadata=proposal.get('metadata',{})
-    directory=relative(metadata.get('test_directory','.' ))
+    relative(metadata.get('test_directory','.' ))  # rejects an unsafe test directory
     files=proposal.get('files')
     if not isinstance(files,list) or len(files)==0:
         raise ProviderError('Proposal must contain at least one generated test file.')
@@ -633,7 +630,6 @@ def strengthen(snapshot,config,environment,suite,strength,policy,key,trial=None,
     from .python_repository import relative
     from execution_core.contracts import report
     from .python_quality import self_check
-    root=snapshot.path/config['component_root']
     _,modules=catalog(snapshot,config)
     by_path={m['id']:m for m in modules.values()}
     gaps={}

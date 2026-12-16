@@ -83,8 +83,37 @@ from project_management import WorkspaceWriteGate
 workspace_writes = WorkspaceWriteGate()
 
 
+LOCAL_HOSTS = {'localhost', '127.0.0.1', '::1', *filter(None, (h.strip().lower() for h in os.getenv('TRACEFOLD_ALLOWED_HOSTS', '').split(',')))}
+
+
+def _host_name(value):
+    """The host part of a Host header or an origin, without port or brackets."""
+    value = (value or '').strip().lower()
+    value = re.sub(r'^[a-z][a-z0-9+.-]*://', '', value).split('/', 1)[0]
+    if value.startswith('['):
+        return value[1:value.find(']')] if ']' in value else ''
+    return value.rsplit(':', 1)[0] if value.count(':') == 1 else value
+
+
+def foreign_request(request):
+    """Tracefold runs on this computer and has no sign-in. A web page on another site must not be able to use it from
+    the browser: requests naming another host (DNS rebinding) and changes sent from another site's page are refused."""
+    if _host_name(request.headers.get('host')) not in LOCAL_HOSTS:
+        return 'This address is not allowed. Open Tracefold at http://127.0.0.1 or http://localhost.'
+    if request.method in ('POST', 'PUT', 'PATCH', 'DELETE'):
+        origin = request.headers.get('origin')
+        if origin is not None and _host_name(origin) not in LOCAL_HOSTS:
+            return 'Changes can only be made from Tracefold itself.'
+        if origin is None and request.headers.get('sec-fetch-site') == 'cross-site':
+            return 'Changes can only be made from Tracefold itself.'
+    return None
+
+
 @app.middleware('http')
 async def protect_workspace_deletion(request, call_next):
+    problem = foreign_request(request)
+    if problem:
+        return JSONResponse(status_code=403, content={'detail': problem})
     if request.url.path.startswith('/api/') and request.method in ('POST', 'PUT', 'PATCH', 'DELETE'):
         try:
             with workspace_writes.enter(exclusive=request.method == 'DELETE'):
@@ -368,7 +397,8 @@ from providers.cpp_repository import CHostProvider
 
 execution_service = ExecutionService(engine, {'c-host': CHostProvider(),
                                               'python-pytest': PythonRepositoryProvider(environments_dir=os.getenv('TRACEFOLD_ENVIRONMENTS_DIR') or data_root / 'environments')},
-    GithubSnapshots(snapshot_directory(root, data_root), github, connected, local_resolver=lambda r: LOCAL_PROJECTS.get(r)))
+    GithubSnapshots(snapshot_directory(root, data_root), github, connected, local_resolver=lambda r: LOCAL_PROJECTS.get(r)),
+    export_root=data_root / 'exported')
 from execution_core.jobs import JobManager
 
 job_manager = JobManager(engine, workers=int(os.getenv('TRACEFOLD_JOB_WORKERS', '2')))
@@ -376,7 +406,14 @@ execution_service.release_interrupted()  # jobs run in this process, so anything
 app.include_router(create_execution_router(execution_service, connected, job_manager))
 from project_management import create_project_management_router
 
+from requirements_store import RequirementStore, create_requirements_router
+
+requirement_store = RequirementStore(engine)
+app.include_router(create_requirements_router(requirement_store, connected, execution_service))
+
+
 def delete_local_project(repo):
+    requirement_store.remove_project(repo)  # every deleted project, local or GitHub
     if repo in LOCAL_PROJECTS:
         LOCAL_PROJECTS.pop(repo, None)
         REPOSITORIES.pop(repo, None)

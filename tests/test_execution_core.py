@@ -100,6 +100,17 @@ class CoreTests(unittest.TestCase):
         self.service.prepare(profile['id'],first['profile_hash'])
         self.assertEqual([e['id'] for e in released],['emulator-state:42'])
 
+    def test_environment_shared_with_another_profile_is_kept(self):
+        released=[]
+        self.provider.release_environment=released.append
+        first=self.create()
+        first=self.service.prepare(first['id'],first['profile_hash'])
+        other=self.service.create('owner/repo','other',self.provider.id,{'device_suite':'screen'})
+        self.service.prepare(other['id'],other['profile_hash'])  # same inputs, same environment identity
+        self.provider.prepare=lambda *args:{'status':'ready','id':'emulator-state:43','target':'contract-test-device'}
+        self.service.prepare(first['id'],first['profile_hash'])
+        self.assertEqual(released,[])
+
     def test_environment_preparation_failure_remains_visible(self):
         profile=self.create()
         def fail(*args):

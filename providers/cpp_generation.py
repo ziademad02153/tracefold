@@ -1204,6 +1204,8 @@ def stub_headers(snapshot, config, broken, stand_ins, policy):
     root = snapshot.path / config['component_root']
     includes = {m: [l for l in read(root / m).splitlines() if l.strip().startswith('#include')][:40] for m in broken}
     payload = {'stand_in_headers': sorted(stand_ins)[:80], 'compiler_errors': errors, 'module_includes': includes}
+    if not model_settings.reachable():
+        return {}  # optional step: preparation finishes without it when the model server is not reachable
     try:
         result = model_call(Stubs, [{'role': 'system', 'content': STUB_PROMPT}, {'role': 'user', 'content': json.dumps(payload)[:60000]}],
                             min(240, policy.generation_seconds), num_predict=8192)

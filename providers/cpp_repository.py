@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from execution_core.contracts import ProviderError, identity, report
 from .docker_worker import command, remove, run_args
 
-IMAGE = 'tracefold-cpp:1'
+IMAGE = 'tracefold-cpp:2'
 RUNNER_DIR = Path(__file__).resolve().parent.parent / 'runner' / 'cpp'
 HARNESS = Path(__file__).with_name('cpp_harness.py')
 SOURCE_EXT = ('.c', '.cpp', '.cc', '.cxx', '.ino')
@@ -83,6 +83,13 @@ class Config(BaseModel):
     defines: list[str] = Field(default_factory=list, max_length=200)
     test_timeout: int = Field(default=10, ge=2, le=60)
     memory_check: bool = True
+    word_size: int = 64  # 32: int, long and pointers have 4 bytes, as on 32-bit microcontrollers
+
+
+def inputs_identity(config):
+    """Identity of the settings an environment was prepared for. The 64-bit default is left out, so environments
+    prepared before the word-size setting existed stay valid."""
+    return identity({k: v for k, v in config.items() if not (k == 'word_size' and v == 64)})
 
 
 def compiler_errors(log, limit=6000):
@@ -167,16 +174,24 @@ def module_symbols(source, cxx=False):
 
 
 def detect_family(texts, files):
+    """The hardware family with the most evidence. Headers the project itself contains do not count as SDK evidence
+    (a project file named esp_link.h does not make an STM32 project an ESP32 one)."""
     joined = '\n'.join(texts)
-    if any(f.endswith('.ino') for f in files) or '#include <Arduino.h>' in joined or '#include "Arduino.h"' in joined:
+    if any(f.endswith('.ino') for f in files) or re.search(r'#\s*include\s*[<"]Arduino\.h[>"]', joined):
         return 'arduino'
-    if re.search(r'#\s*include\s*<avr/', joined):
-        return 'avr'
-    if re.search(r'#\s*include\s*[<"](esp_\w+|freertos/FreeRTOS)\.h[>"]', joined) or any(f.endswith('sdkconfig') for f in files):
-        return 'esp32'
-    if re.search(r'#\s*include\s*[<"](stm32\w+|core_cm\w+|cmsis_\w+|nrf\w*|sam\w+|LPC\w+|fsl_\w+|MK\w+)\.h[>"]', joined, re.I):
-        return 'cortex-m'
-    return 'generic'
+    own = {PurePosixPath(f).name.lower() for f in files}
+
+    def count(pattern, sdk_outside=False):
+        # ESP-IDF is never copied into a project, so an esp_*.h the project contains is its own file. Vendor SDKs of
+        # other families (STM32 HAL, CMSIS) are usually copied in, so they count wherever they are.
+        return sum(1 for text in texts for header in re.findall(pattern, text) if not sdk_outside or PurePosixPath(header).name.lower() not in own)
+
+    scores = {'avr': count(r'#\s*include\s*<(avr/\w+\.h)>'),
+              'esp32': count(r'#\s*include\s*[<"]((?:esp_\w+|freertos/FreeRTOS|driver/\w+|nvs_flash|sdkconfig)\.h)[>"]', sdk_outside=True)
+                       + 5 * any(PurePosixPath(f).name in ('sdkconfig', 'sdkconfig.defaults') for f in files),
+              'cortex-m': count(r'#\s*include\s*[<"]((?:stm32\w+|core_cm\w+|cmsis_\w+|nrf\w*|sam\w+|LPC\w+|fsl_\w+|MK\w+)\.h)[>"]')}
+    best = max(scores, key=lambda k: scores[k])
+    return best if scores[best] else 'generic'
 
 
 def detect_defines(root, files, family):
@@ -188,15 +203,21 @@ def detect_defines(root, files, family):
             continue  # a library's own build settings are not the project's
         if PurePosixPath(lower).name == 'makefile' or lower.endswith('.mk'):
             text = read(root / name, 200000)
-            for block in re.findall(r'^\s*C_DEFS\s*[:+]?=\s*((?:.*\\\n)*.*)$', text, re.M):
-                defines += re.findall(r'-D\s*([A-Za-z_]\w*(?:=[^\s\\]+)?)', block)
+            # C_DEFS (STM32CubeMX), and any CFLAGS/CPPFLAGS/DEFINES assignment (hand-written Makefiles).
+            for block in re.findall(r'^\s*(?:C_DEFS|\w*(?:CFLAGS|CPPFLAGS|DEFINES|DEFS))\s*[:+?]?=\s*((?:.*\\\n)*.*)$', text, re.M):
+                defines += re.findall(r'(?<![\w-])-D\s*([A-Za-z_]\w*(?:=[^\s\\$()]+)?)', block)
         elif PurePosixPath(lower).name == 'cmakelists.txt':
             text = read(root / name, 200000)
-            for block in re.findall(r'(?:add_compile_definitions|add_definitions|target_compile_definitions)\s*\(([^)]*)\)', text, re.I):
+            blocks = re.findall(r'(?:add_compile_definitions|add_definitions|target_compile_definitions)\s*\(([^)]*)\)', text, re.I)
+            # Symbols collected in a variable first (STM32CubeMX's MX_Defines_Syms, symbols_SYMB ...), used by the calls above.
+            blocks += re.findall(r'set\s*\(\s*\w*(?:SYMB|DEFINE|Define|_DEFS|_Defs)\w*\s+([^)]*)\)', text)
+            for block in blocks:
                 for token in block.split():
                     token = token.strip('"').removeprefix('-D')
-                    # Upper-case symbols only: target names and keywords in the same call are lower or mixed case.
-                    if re.fullmatch(r'[A-Z_][A-Z0-9_]*(=[^\s$]+)?', token) and token not in ('PRIVATE', 'PUBLIC', 'INTERFACE'):
+                    # Upper-case symbols, or chip names such as STM32F103xB: target names and keywords in the same call
+                    # are lower or mixed case without digits.
+                    symbol = re.fullmatch(r'[A-Z_][A-Z0-9_]*(=[^\s$]+)?', token) or re.fullmatch(r'[A-Z][A-Z0-9]*\d[A-Za-z0-9_]*', token)
+                    if symbol and token not in ('PRIVATE', 'PUBLIC', 'INTERFACE'):
                         defines.append(token)
         elif PurePosixPath(lower).name == 'platformio.ini':
             text = read(root / name, 100000)
@@ -217,10 +238,112 @@ def detect_defines(root, files, family):
         defines.append('__AVR_ATmega328P__')
     if family in ('avr', 'arduino') and not any(d.startswith('F_CPU') for d in defines):
         defines.append('F_CPU=16000000UL')
+    if family == 'arduino' and not any(d.startswith('__AVR_') for d in defines):
+        chip = arduino_avr_chip(root, files)
+        if chip:
+            defines += [chip, 'ARDUINO_ARCH_AVR']
     if family == 'arduino' and not any(d.split('=')[0] == 'ARDUINO' for d in defines):
         # The Arduino IDE always passes its version; libraries choose Arduino.h over the pre-1.0 WProgram.h with it.
         defines.append('ARDUINO=10819')
     return list(dict.fromkeys(d for d in defines if DEFINE.fullmatch(d)))[:150]
+
+
+AVR_BOARDS = {'uno': '328P', 'nano': '328P', 'pro': '328P', 'mini': '328P', 'atmega328': '328P', 'leonardo': '32U4', 'micro': '32U4',
+              '32u4': '32U4', 'promicro': '32U4', 'esplora': '32U4', 'yun': '32U4', 'mega': '2560', '2560': '2560', '1280': '1280',
+              '1284': '1284P', '644': '644P', 'attiny85': 'tiny85'}
+
+
+def arduino_avr_chip(root, files):
+    """The AVR chip define (for example __AVR_ATmega328P__) when an Arduino project is built for an AVR board, from
+    platformio.ini, library.properties or the chip names its code checks for. None for other boards (ESP32, ARM...)."""
+    own = [f for f in files if not is_vendor(f) or '.pio/libdeps' in f]
+    for name in own:
+        if PurePosixPath(name).name == 'platformio.ini':
+            text = read(root / name, 100000).lower()
+            if 'atmelavr' in text:
+                board = re.search(r'^\s*board\s*=\s*(\S+)', text, re.M)
+                key = next((k for k in AVR_BOARDS if board and k in board.group(1)), 'uno')
+                return f'__AVR_ATmega{AVR_BOARDS[key]}__' if not AVR_BOARDS[key].startswith('tiny') else '__AVR_ATtiny85__'
+            if re.search(r'platform\s*=\s*(espressif|ststm|nordic|atmelsam|teensy|raspberrypi)', text):
+                return None
+    texts = ' '.join(read(root / f, 200000) for f in [f for f in own if f.lower().endswith(SOURCE_EXT + HEADER_EXT)][:400])
+    named = re.findall(r'__AVR_(ATmega\w+?|ATtiny\w+?)__', texts)
+    architectures = ' '.join(read(root / f, 5000) for f in own if PurePosixPath(f).name == 'library.properties')
+    avr_only = re.search(r'^architectures\s*=\s*avr\s*$', architectures, re.M | re.I)
+    if architectures.strip() and not avr_only:
+        return None  # a library for several kinds of boards: its portable code is the part to test
+    if named or avr_only or re.search(r'#\s*include\s*<avr/io\.h>', texts):
+        from collections import Counter
+        common = [n for n in named if n in ('ATmega328P', 'ATmega32U4', 'ATmega2560', 'ATmega1280', 'ATmega644P', 'ATmega1284P', 'ATtiny85')]
+        chip = Counter(common).most_common(1)[0][0] if common else 'ATmega328P'
+        return f'__AVR_{chip}__'
+    return None
+
+
+def kconfig_header(root, files):
+    """CONFIG_ settings of a Zephyr or ESP-IDF project as a header: the defaults declared in the project's Kconfig files,
+    then the values chosen in prj.conf, sdkconfig or sdkconfig.defaults. None when the project has no Kconfig files."""
+    own = [f for f in files if not is_vendor(f) and not is_test_path(f)]
+    kconfig = [f for f in own if PurePosixPath(f).name.startswith('Kconfig')]
+    chosen_files = [f for f in own if PurePosixPath(f).name in ('prj.conf', 'sdkconfig', 'sdkconfig.defaults')]
+    if not kconfig and not chosen_files:
+        return None
+    values, kinds = {}, {}
+    for name in kconfig[:200]:
+        current, choice_default, kind = None, None, None
+        for line in read(root / name, 400000).splitlines():
+            text = line.split('#', 1)[0].strip()
+            words = text.split()
+            if not words:
+                continue
+            if words[0] in ('config', 'menuconfig') and len(words) > 1:
+                current, kind = words[1], None
+            elif words[0] == 'choice':
+                current, choice_default = None, None
+            elif words[0] == 'endchoice':
+                if choice_default:
+                    values.setdefault(choice_default, 'y')
+                    kinds.setdefault(choice_default, 'bool')
+                current = None
+            elif words[0] in ('bool', 'tristate', 'int', 'hex', 'string') and current:
+                kind = kinds[current] = 'bool' if words[0] == 'tristate' else words[0]
+            elif words[0] in ('def_bool', 'def_int', 'def_hex', 'def_string') and current and len(words) > 1:
+                kinds[current] = words[0][4:]
+                if current not in values and ' if ' not in text:
+                    values[current] = text.split(None, 1)[1].strip()
+            elif words[0] == 'default' and len(words) > 1:
+                value = text.split(None, 1)[1].split(' if ')[0].strip()
+                if current is None:
+                    choice_default = value
+                elif current not in values:
+                    values[current] = value
+            elif words[0] in ('endmenu', 'menu', 'if', 'endif', 'source', 'rsource', 'osource', 'orsource', 'comment', 'mainmenu'):
+                current = None
+    for name in chosen_files:
+        for line in read(root / name, 200000).splitlines():
+            match = re.match(r'^\s*CONFIG_([A-Za-z0-9_]+)=(.*)$', line)
+            unset = re.match(r'^\s*#\s*CONFIG_([A-Za-z0-9_]+) is not set', line)
+            if match:
+                values[match.group(1)] = match.group(2).strip()
+            elif unset:
+                values[unset.group(1)] = 'n'
+    lines = ['/* Tracefold: CONFIG_ settings from the project\'s Kconfig defaults and configuration files. */', '#pragma once']
+    for key in sorted(values):
+        value, kind = values[key], kinds.get(key)
+        if not re.fullmatch(r'[A-Za-z0-9_]+', key):
+            continue
+        if value in ('y', 'm'):
+            lines.append(f'#define CONFIG_{key} 1')
+        elif value == 'n':
+            continue
+        elif kind == 'string' or value.startswith('"'):
+            text = value if value.startswith('"') and value.endswith('"') else '"' + value.replace('"', '') + '"'
+            lines.append(f'#define CONFIG_{key} {text}')
+        elif re.fullmatch(r'-?(0x[0-9A-Fa-f]+|\d+)', value):
+            lines.append(f'#define CONFIG_{key} {value}')
+        elif re.fullmatch(r'[A-Za-z_]\w*', value) and value in values and values[value] not in ('y', 'n', 'm'):
+            continue  # a default that refers to another symbol's value; left out rather than guessed
+    return '\n'.join(lines) + '\n' if len(lines) > 2 else None
 
 
 def device_define(root, files, mcu):
@@ -233,6 +356,12 @@ def device_define(root, files, mcu):
             return best[0].upper().removesuffix('XX') + 'xx'
     if len(headers) == 1:
         return headers[0].upper().removesuffix('XX') + 'xx'
+    # The startup file is chosen per chip: startup_stm32f103xb.s means STM32F103xB.
+    startups = {PurePosixPath(f).name.lower() for f in files if re.fullmatch(r'startup_stm32[a-z]\d\w*x\w\.(s|S)', PurePosixPath(f).name, re.I)}
+    if len(startups) == 1:
+        match = re.fullmatch(r'startup_stm32([a-z]\d\w*?)x(\w)\.s', startups.pop())
+        if match:
+            return 'STM32' + match.group(1).upper() + ('xx' if match.group(2) == 'x' else 'x' + match.group(2).upper())
     return None
 
 
@@ -248,6 +377,33 @@ def include_dirs(files, texts=()):
     project = [d for d in dirs if not is_vendor(d + '/x') and not is_test_path(d + '/x.h')]
     vendor = [d for d in dirs if is_vendor(d + '/x') and not is_test_path(d + '/x.h')]
     return project[:300], vendor[:300]
+
+
+def firmware_roots(root, files):
+    """Folders that each hold a separate firmware project (their own chip and build settings) when one folder contains
+    several: a CubeMX .ioc, a PlatformIO, Keil or IAR project, a CubeIDE project, or a Makefile/CMake file that names a chip
+    or a project. Empty when the folder is one project."""
+    found = set()
+    for name in files:
+        if is_vendor(name) or is_test_path(name):
+            continue
+        path = PurePosixPath(name)
+        folder = str(path.parent)
+        marker = path.name.lower()
+        if marker.endswith(('.ioc', '.uvprojx', '.uvproj', '.ewp')) or marker in ('platformio.ini', '.cproject'):
+            found.add(folder)
+        elif marker == 'makefile' and re.search(r'C_DEFS|-mcpu=|^\s*MCU\s*[:?]?=|-D\s*STM32|-mmcu=', read(root / name, 200000), re.M):
+            found.add(folder)
+        elif marker == 'cmakelists.txt' and re.search(r'^\s*project\s*\(', read(root / name, 200000), re.M | re.I):
+            found.add(folder)
+    roots = sorted(f for f in found if f != '.')
+    # A project folder inside another project folder (for example a CMake subproject) belongs to the outer one.
+    roots = [r for r in roots if not any(r != o and r.startswith(o + '/') for o in roots)]
+    return roots if len(roots) >= 2 else []
+
+
+def owning_root(module, roots):
+    return max((r for r in roots if module.startswith(r + '/')), key=len, default=None)
 
 
 class CHostProvider:
@@ -276,16 +432,23 @@ class CHostProvider:
                  if any(test(f) for f in files if not is_vendor(f))]
         config = {'component_root': component, 'family': family, 'c_std': 'gnu11', 'cxx_std': 'gnu++17',
                   'include_dirs': project_dirs, 'vendor_include_dirs': vendor_dirs, 'defines': detect_defines(root, files, family),
-                  'test_timeout': 10, 'memory_check': True}
+                  'test_timeout': 10, 'memory_check': True,
+                  # Microcontroller code is built with 4-byte int, long and pointers (an AVR's int has 2 bytes, which
+                  # no host build reproduces; its long has 4, so 32 is still the closer choice).
+                  'word_size': 64 if family == 'generic' else 32}
         existing = [f for f in files if is_test_path(f) and f.lower().endswith(SOURCE_EXT)]
+        projects = firmware_roots(root, files)
         return {'component_root': component, 'language': 'c' if not any(f.lower().endswith(('.cpp', '.cc', '.cxx')) for f in testable) else 'c/c++',
                 'family': family, 'build_systems': build, 'recommended_config': config, 'execution_mode': 'docker',
                 'source_files': len(sources), 'testable_modules': len(testable), 'vendor_files': sum(is_vendor(f) for f in sources),
-                'test_files': len(existing), 'project_name': root.resolve().name,
+                'test_files': len(existing), 'project_name': root.resolve().name, 'firmware_projects': projects[:100],
                 'limits': ['Firmware logic is built and run on this computer (x86) in a sandbox, not on the microcontroller',
                            'Hardware calls are replaced by automatic fakes and registers by ordinary memory; timing, interrupts '
                            'firing on their own and real peripheral behaviour are not simulated',
-                           'Integer sizes follow the host (int is 32-bit, pointers are 64-bit)']}
+                           'Integer sizes: 32-bit builds (the default for microcontrollers) give int, long and pointers 4 bytes like '
+                           'the chip; on 8-bit AVR chips int has 2 bytes, which a host build cannot reproduce']
+                + ([f'This folder holds {len(projects)} separate firmware projects; each file is built with the chip settings and '
+                    'headers of its own project'] if projects else [])}
 
     @staticmethod
     def looks_like(snapshot, component='.'):
@@ -303,6 +466,8 @@ class CHostProvider:
         except ValueError as failure:
             raise ProviderError('Invalid C/C++ configuration: ' + str(failure)) from failure
         config = parsed.model_dump()
+        if config['word_size'] not in (32, 64):
+            raise ProviderError('Word size must be 32 (like a 32-bit microcontroller) or 64.')
         if config['family'] not in FAMILIES:
             raise ProviderError('Unknown hardware family. Use one of: ' + ', '.join(FAMILIES))
         if not re.fullmatch(r'(gnu|c)(89|90|99|11|17|18|2x|23)', config['c_std']) or not re.fullmatch(r'(gnu|c)\+\+(98|03|11|14|17|20|2a|23)', config['cxx_std']):
@@ -319,7 +484,10 @@ class CHostProvider:
     # ------------------------------------------------------------ container
 
     def _image(self):
-        code, output = command(['docker', 'info'], seconds=6)
+        try:
+            code, output = command(['docker', 'info', '--format', '{{.ServerVersion}}'], seconds=25)
+        except ProviderError as failure:
+            raise ProviderError('Docker Desktop is not answering (it may still be starting). Wait until it shows "Engine running", then retry.') from failure
         if code != 0:
             raise ProviderError('Docker Desktop is not running on your machine. Please open Docker Desktop from the Windows Start menu to enable firmware testing.')
         code, output = command(['docker', 'image', 'inspect', '--format', '{{.Id}}', IMAGE], seconds=12)
@@ -338,10 +506,22 @@ class CHostProvider:
     def _job(self, config, environment, action, **extra):
         manifest = (environment or {}).get('manifest', {})
         root = '/source' + ('' if config['component_root'] == '.' else '/' + config['component_root'])
+        roots = manifest.get('firmware_roots') or {}
+        if roots and extra.get('units'):
+            # Several firmware projects in one folder: each file builds with its own project's chip settings and headers.
+            units = []
+            for unit in extra['units']:
+                owner = owning_root(unit['module'], list(roots))
+                if owner:
+                    settings = roots[owner]
+                    unit = {**unit, 'defines': settings['defines'] + manifest.get('extra_defines', []),
+                            'include_dirs': settings['include_dirs'], 'vendor_include_dirs': settings['vendor_include_dirs']}
+                units.append(unit)
+            extra = {**extra, 'units': units}
         return {'action': action, 'root': root, 'family': config['family'], 'c_std': config['c_std'], 'cxx_std': config['cxx_std'],
                 'include_dirs': config['include_dirs'], 'vendor_include_dirs': config['vendor_include_dirs'], 'defines': config['defines'] + manifest.get('extra_defines', []),
                 'shim_files': manifest.get('shim_files', {}), 'test_timeout': config['test_timeout'],
-                'memory_check': config['memory_check'], 'workers': WORKERS, **extra}
+                'memory_check': config['memory_check'], 'word_size': config.get('word_size', 64), 'workers': WORKERS, **extra}
 
     def _run(self, snapshot, job, seconds, limit=8_000_000):
         """Run the harness once in a fresh, network-less container; returns its JSON result."""
@@ -385,12 +565,25 @@ class CHostProvider:
         started = monotonic()
         image = self._image()
         modules = [m['id'] for m in catalog(snapshot, config).values()][:80]
-        from .cpp_standins import NEWLIB_ANSI, STM32_HAL, chip_guard_choice, standin
+        from .cpp_standins import CMSIS_OS, EMPTY_TYPES, ESP_IDF, FREERTOS, NEWLIB_ANSI, STM32_HAL, chip_guard_choice, rtos_or_sdk, standin
         shim_files, status, log, extra_defines = {}, {}, [], []
-        environment = {'manifest': {'shim_files': shim_files, 'extra_defines': extra_defines}}
         root = snapshot.path / config['component_root']
-        if any('_BEGIN_STD_C' in read(root / f) for f in walk(root)[:3000] if f.lower().endswith(HEADER_EXT)):
+        roots = self._root_settings(root, config)
+        environment = {'manifest': {'shim_files': shim_files, 'extra_defines': extra_defines, 'firmware_roots': roots}}
+        all_files = walk(root)
+        if any('_BEGIN_STD_C' in read(root / f) for f in all_files[:3000] if f.lower().endswith(HEADER_EXT)):
             shim_files['_ansi.h'] = NEWLIB_ANSI
+        if any(PurePosixPath(f).name.lower() == 'portmacro.h' and '/portable/' in '/' + f.lower() for f in all_files):
+            # FreeRTOS ships one port per CPU and compiler (portable/GCC/ARM_CM4F, ARM_CM23, ...), all assembly for the real
+            # chip. The project's FreeRTOS headers are kept; the port becomes the host port, whichever folder comes first.
+            from .cpp_standins import FREERTOS_HOST_PORT
+            shim_files['portmacro.h'] = FREERTOS_HOST_PORT
+            log.append('FreeRTOS runs with its PC port; the project\'s own FreeRTOS headers and settings are used.')
+        kconfig = kconfig_header(root, all_files)
+        if kconfig:
+            # Zephyr and ESP-IDF builds generate these settings from Kconfig; every file sees them, as with the real build.
+            shim_files['tf_kconfig.h'] = kconfig
+            log.append(f'{kconfig.count(chr(10) + "#define ")} build settings (CONFIG_...) were read from the project\'s Kconfig files.')
         pending = list(modules)
         for round_number in range(6):
             if not pending or monotonic() - started > policy.prepare_seconds:
@@ -404,16 +597,39 @@ class CHostProvider:
                 status[unit['module']] = unit
                 for header in unit.get('missing_headers', []):
                     if header not in shim_files and len(shim_files) < 400 and not header.startswith('/'):
-                        built_in = standin(header, config['family']) or self._from_template(snapshot, config, header)
+                        name = PurePosixPath(header).name
+                        if name in ('sdkconfig.h', 'autoconf.h') and 'tf_kconfig.h' in shim_files:
+                            built_in = f'/* Tracefold stand-in: {header} holds the project\'s Kconfig settings. */\n#pragma once\n#include "tf_kconfig.h"\n'
+                        else:
+                            built_in = (standin(header, config['family']) or rtos_or_sdk(header, config['family'])
+                                        or self._from_template(snapshot, config, header))
                         if built_in and 'tf_stm32_hal.h' in built_in:
                             shim_files.setdefault('tf_stm32_hal.h', STM32_HAL)
-                        shim_files[header] = built_in or f'/* Tracefold stand-in: {header} is not part of the project (SDK or generated file). */\n#pragma once\n'
+                        if built_in and ('tf_freertos.h' in built_in or 'tf_cmsis_os.h' in built_in):
+                            shim_files.setdefault('tf_freertos.h', FREERTOS)
+                            if 'tf_cmsis_os.h' in built_in:
+                                shim_files.setdefault('tf_cmsis_os.h', CMSIS_OS)
+                        if built_in and built_in in ESP_IDF.values():
+                            shim_files.setdefault('esp_err.h', ESP_IDF['esp_err.h'])
+                        # An SDK header always brings the basic integer and bool types with it; projects rely on that. Every
+                        # ESP-IDF header also brings esp_err_t and the IDF version macros.
+                        esp = config['family'] == 'esp32'
+                        if esp:
+                            shim_files.setdefault('esp_err.h', ESP_IDF['esp_err.h'])
+                            shim_files.setdefault('esp_idf_version.h', ESP_IDF['esp_idf_version.h'])
+                        shim_files[header] = built_in or (f'/* Tracefold stand-in: {header} is not part of the project (SDK or generated file). */\n'
+                                                          f'#pragma once\n{EMPTY_TYPES}'
+                                                          + ('#include "esp_err.h"\n#include "esp_idf_version.h"\n' if esp else ''))
                         added = True
                 if not unit['ok'] and not unit.get('missing_headers'):
-                    choice = self._chip_guard(snapshot, config, unit.get('log', ''), extra_defines, chip_guard_choice)
+                    # In a folder with several firmware projects the choice belongs to the file's own project only.
+                    owner = owning_root(unit['module'], list(roots))
+                    chosen = roots[owner]['defines'] if owner else extra_defines
+                    choice = self._chip_guard(snapshot, config, unit.get('log', ''), chosen + extra_defines, chip_guard_choice)
                     if choice:
-                        extra_defines.append(choice)
-                        log.append(f'{choice} was defined because a header stops until one of its build options (chip family or interface) is chosen.')
+                        chosen.append(choice)
+                        log.append(f'{choice} was defined{" for " + owner if owner else ""} because a header stops until one of its build '
+                                   'options (chip family or interface) is chosen.')
                         added = True
                         retry.append(unit['module'])
             pending = [u['module'] for u in result['units'] if not u['ok'] and u.get('missing_headers')] + retry
@@ -435,17 +651,39 @@ class CHostProvider:
             first = next(iter(status.values()), {})
             raise ProviderError('None of the firmware files could be built on this computer. First problem:\n' + (first.get('log') or '')[-3000:])
         manifest = {'suite_execution_version': 1, 'image': IMAGE, 'harness_sha256': hashlib.sha256(HARNESS.read_bytes()).hexdigest(),
-                    'shim_files': shim_files, 'extra_defines': extra_defines, 'family': config['family'],
+                    'shim_files': shim_files, 'extra_defines': extra_defines, 'family': config['family'], 'firmware_roots': roots,
                     'modules': {m: {'ok': bool(status.get(m, {}).get('ok')), 'fakes': status.get(m, {}).get('fakes', {}),
                                     'fakes_header': status.get(m, {}).get('fakes_header', '')[:20000],
                                     'problem': '' if status.get(m, {}).get('ok') else (status.get(m, {}).get('log') or 'not checked')[-2500:]}
                                 for m in modules},
                     'packages': ['Unity', 'GoogleTest', 'FFF', 'AddressSanitizer', 'UndefinedBehaviorSanitizer', 'gcov', 'cppcheck']}
         return {'status': 'ready', 'id': image, 'target': 'docker-cpp', 'base_image': IMAGE, 'source_hash': snapshot.content_hash,
-                'profile_inputs_hash': identity(config), 'manifest': manifest,
+                'profile_inputs_hash': inputs_identity(config), 'manifest': manifest,
                 'log': f'{len(ready)} of {len(modules)} firmware files build on the host. ' + ' '.join(log) + (' ' if log else '') +
                        (f'{len(shim_files)} missing SDK header(s) replaced by stand-ins.' if shim_files else ''),
                 'dependency_mode': 'pinned toolchain image; no network access during builds or tests'}
+
+    @staticmethod
+    def _root_settings(root, config):
+        """Per-project defines and header folders when the folder holds several firmware projects (empty otherwise).
+        Folders inside another project are left out; folders outside every project (shared code) are kept for all."""
+        files = walk(root)
+        roots = firmware_roots(root, files)
+        if not roots:
+            return {}
+        everywhere = set(detect_defines(root, files, config['family']))
+        own_choice = [d for d in config['defines'] if d not in everywhere]  # added by the person, so used everywhere
+
+        def inside(folder, project):
+            return folder == project or folder.startswith(project + '/')
+
+        settings = {}
+        for project in roots:
+            local = [f[len(project) + 1:] for f in files if f.startswith(project + '/')]
+            defines = list(dict.fromkeys(detect_defines(root / project, local, config['family']) + own_choice))
+            pick = lambda dirs: ([d for d in dirs if inside(d, project)] + [d for d in dirs if not any(inside(d, r) for r in roots)])
+            settings[project] = {'defines': defines[:150], 'include_dirs': pick(config['include_dirs']), 'vendor_include_dirs': pick(config['vendor_include_dirs'])}
+        return settings
 
     @staticmethod
     def _from_template(snapshot, config, header):
@@ -483,7 +721,7 @@ class CHostProvider:
         return choice if choice and choice not in config['defines'] + chosen else None
 
     def _check_environment(self, snapshot, config, environment):
-        if environment.get('target') != 'docker-cpp' or environment.get('profile_inputs_hash') != identity(config):
+        if environment.get('target') != 'docker-cpp' or environment.get('profile_inputs_hash') != inputs_identity(config):
             raise ProviderError('Prepare a compatible environment for this project configuration.')
 
     # ------------------------------------------------------------ runs

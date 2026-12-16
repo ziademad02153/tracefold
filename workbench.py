@@ -19,7 +19,6 @@ from sqlalchemy import Column, JSON, MetaData, String, Table, select, update
 from ai_review import current_model
 import model_settings
 from test_runner import execute_test, runner_status, summarize
-import os
 
 SAFE_IMPORTS = {"math", "decimal", "fractions", "statistics", "datetime", "re", "itertools", "functools", "typing", "collections"}
 MAX_SOURCE = 30000

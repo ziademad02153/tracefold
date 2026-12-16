@@ -1,10 +1,7 @@
 """Runs only inside the isolated offline preparation container."""
 import hashlib
-import importlib.metadata
 import json
-import os
 from pathlib import Path
-import platform
 import shutil
 import subprocess
 import sys

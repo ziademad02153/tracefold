@@ -11,7 +11,7 @@ import {runJob,waitForJob,type Job} from './jobs'
 export type ProjectRun={id:string;session_id:string;status:string;completed_at:string;sha:string;summary?:{total:number;passed:number;failed:number;blocked:number;skipped:number;not_run:number}|null}
 export type ProjectSummary={repo:string;suite_count:number;test_count:number;run_count:number;latest_run:ProjectRun|null;suites:{id:string;function:string;path:string;test_count:number;created_at:string}[];runs:ProjectRun[]}
 
-export function ProjectNavigation({repo,active,language}:{repo:string;active:'overview'|'tests'|'runs'|'ai-review';language?:string}){
+export function ProjectNavigation({repo,active,language}:{repo:string;active:'overview'|'tests'|'runs'|'ai-review'|'requirements';language?:string}){
   const encoded=encodeURIComponent(repo)
   const local=repo.startsWith('local/')
   const name=local?repo.slice(6):repo.split('/').pop()||repo
@@ -22,7 +22,7 @@ export function ProjectNavigation({repo,active,language}:{repo:string;active:'ov
         <p className="project-meta">{local?'Folder on this computer':<>GitHub · {repo.split('/')[0]}</>}{language?' · '+language:''}</p></div>
       <ProjectActions repo={repo}/>
     </div>
-    <nav className="project-tabs" aria-label="Project navigation">{([['overview','Overview','project'],['runs','Run history','runs'],['ai-review','Pull request review','ai-review']] as const).filter(([key])=>!(local&&key==='ai-review')).map(([key,label,route])=><a key={key} href={'#'+route+'/'+encoded} aria-current={active===key?'page':undefined}>{label}</a>)}</nav>
+    <nav className="project-tabs" aria-label="Project navigation">{([['overview','Overview','project'],['requirements','Requirements','requirements'],['runs','Run history','runs'],['ai-review','Pull request review','ai-review']] as const).filter(([key])=>!(local&&key==='ai-review')).map(([key,label,route])=><a key={key} href={'#'+route+'/'+encoded} aria-current={active===key?'page':undefined}>{label}</a>)}</nav>
   </div>
 }
 
@@ -221,13 +221,16 @@ export function ProjectHome({repo}:{repo:string}){
         </fieldset>
         <div className="test-types" aria-label="Types of testing included">
           <span className="test-types-title">Included:</span>
-          {(firmware?[['Unit','each firmware function on its own'],['Hardware fakes','every HAL/driver call is faked and checked'],['Registers','register values set and read by the tests'],
+          {(!profile?[['Unit','each function on its own'],['Boundary / Edge cases','values exactly at the limits'],['Fault injection','simulated failures: lost sensor, timeouts, error codes'],
+            ['Regression','the same tests re-check every change'],['Mutation','Protection score: planted mistakes the tests must catch']]
+           :firmware?[['Unit','each firmware function on its own'],['Hardware fakes','every HAL/driver call is faked and checked'],['Registers','register values set and read by the tests'],
             ['Interrupts','interrupt handlers called directly'],['Boundary / Edge cases','values exactly at the limits'],['Fault injection','failed sensors, timeouts and error codes from the hardware'],
             ['Memory safety','buffer overruns, use after free, undefined behaviour'],['Regression','the same tests re-check every change'],['Mutation','Protection score: planted mistakes the tests must catch']]
            :[['Unit','each function on its own'],['Integration','parts working together'],['API','requests and responses (web/API projects)'],
             ['Boundary / Edge cases','values exactly at the limits'],['Negative','wrong or missing input is rejected'],['Fault injection','simulated failures: lost sensor, missing file, no network'],
             ['Regression','the same tests re-check every change'],['Smoke','the program loads and starts'],['Mutation','Protection score: planted mistakes the tests must catch']]).map(([t,h])=><span key={t} className="type-chip" title={h}>✓ {t}</span>)}
           {chosenDepth==='thorough'&&<span className="type-chip extra" title="extra tests for code the first tests did not reach">✓ Coverage gaps</span>}
+          {!profile&&<span className="test-types-note">More types are added once the language is detected (Python, or C/C++ firmware with hardware fakes and memory checks).</span>}
         </div>
         <button className={'button '+(drafts.length?'secondary':'primary-cta')} disabled={!!actionBusy||!!job} onClick={handleAutoPipeline}>
           {job?'Working…':profile?.environment?'Generate new tests':'Start: generate tests'}
@@ -262,12 +265,12 @@ export function ProjectHome({repo}:{repo:string}){
       <article className="metric-card">
         <p className="metric-label">Code the tests reach</p>
         <strong className="metric-value">{latestRun?.coverage?latestRun.coverage.percent_covered_display+'%':'—'}</strong>
-        <span className="metric-note">{latestRun?.coverage?`${latestRun.coverage.covered_lines} of ${latestRun.coverage.num_statements} lines`:`${targets.length} file${targets.length===1?'':'s'} can be tested`}</span>
+        <span className="metric-note">{latestRun?.coverage?`${latestRun.coverage.covered_lines} of ${latestRun.coverage.num_statements} lines`:profile?`${targets.length} file${targets.length===1?'':'s'} can be tested`:'Counted on the first run'}</span>
       </article>
       <article className="metric-card">
         <p className="metric-label">Where tests run</p>
         <strong className="metric-value" style={{fontSize:'20px'}}>{!profile?.environment?'Set up on first run':['docker-linux','docker-cpp'].includes(String(profile.environment.target))?'Sealed container':'Separate environment'}</strong>
-        <span className="metric-note">{firmware?'Built on this computer with fake hardware; no board needed':profile?.environment?.target==='docker-linux'?'Fully isolated from this computer':'Your own Python setup is never changed'}</span>
+        <span className="metric-note">{!profile?'Chosen for the language found: Python, or C/C++ firmware with fake hardware':firmware?'Built on this computer with fake hardware; no board needed':profile.environment?.target==='docker-linux'?'Fully isolated from this computer':'Your own Python setup is never changed'}</span>
       </article>
     </section>
 
