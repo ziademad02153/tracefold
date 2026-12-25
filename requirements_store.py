@@ -17,12 +17,14 @@ from xml.etree import ElementTree
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
+from execution_core.contracts import ProviderError
 from sqlalchemy import Column, JSON, MetaData, String, Table, select, update, delete
 
 MAX_UPLOAD = 15_000_000          # bytes of the original file
 MAX_UNPACKED = 60_000_000        # bytes read from inside a Word or Excel file (zip)
 MAX_TEXT = 2_000_000             # characters of extracted text kept
 MAX_RULES = 600
+MAX_PICTURES = 40
 KINDS = {'.docx': 'Word', '.pdf': 'PDF', '.xlsx': 'Excel', '.txt': 'Text', '.md': 'Text', '.csv': 'Text'}
 IDENTIFIER = re.compile(r'(?<![\w-])((?:REQ|SRS|SYS|SWR|SW|HWR|HW|FR|NFR|UR|SR|PR|CR|SPEC|RQ)[-_.]?\d+(?:[.\-]\d+)*[a-z]?)(?![\w-])', re.I)
 OBLIGATION = re.compile(r'\b(shall|must|should|has to|have to|needs? to|is required to|are required to|will not|shall not|must not)\b'
@@ -119,16 +121,63 @@ def _pdf(data):
         reader = PdfReader(io.BytesIO(data))
         if reader.is_encrypted:
             raise DocumentError('The PDF is password-protected. Save an unprotected copy and upload that.')
-        segments = []
-        for number, page in enumerate(reader.pages[:800], start=1):
-            for line in (page.extract_text() or '').splitlines():
-                if line.strip():
-                    segments.append({'location': f'page {number}', 'text': line.strip()})
-        return segments
+        pages = [[line.strip() for line in (page.extract_text() or '').splitlines() if line.strip()] for page in reader.pages[:800]]
+        furniture, shape = _page_furniture(pages)
+        return [{'location': f'page {number}', 'text': line} for number, lines in enumerate(pages, start=1) for line in lines
+                if shape(line) not in furniture and not CONTENTS.search(line)]
     except DocumentError:
         raise
     except Exception as failure:  # pypdf raises many types for damaged files
         raise DocumentError('The PDF could not be read. It may be damaged or contain scanned images only.') from failure
+
+
+def _page_furniture(pages):
+    """Headers and footers: the same line (page numbers aside) at the top or bottom of most pages."""
+    from collections import Counter
+    shape = lambda line: re.sub(r'\d+', '#', line)
+    edges = Counter(s for lines in pages for s in {shape(l) for l in lines[:2] + lines[-2:]})
+    return {s for s, n in edges.items() if n >= 3 and n * 2 > len(pages) and not IDENTIFIER.search(s)}, shape
+
+
+# "3.2 Heater ........ 14" in a table of contents names a rule without stating it.
+CONTENTS = re.compile(r'(?:\.{4,}|(?:\s\.){4,}|…{2,}|_{5,})\s*\d*\s*$')
+
+
+def pictures(name, data):
+    """Pictures inside a document as (location, base64), for the model that reads pictures, and places nothing could be read from."""
+    extension = '.' + name.rsplit('.', 1)[-1].lower()
+    found, notes = [], []
+
+    def keep(location, raw):
+        if 4000 < len(raw) < 4_000_000 and len(found) < MAX_PICTURES:  # smaller ones are logos and bullets
+            found.append({'location': location, 'data': base64.b64encode(raw).decode()})
+
+    if extension in ('.docx', '.xlsx'):
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            media = sorted(n for n in archive.namelist() if re.search(r'/media/[^/]+\.(?:png|jpe?g|bmp|webp)$', n, re.I))
+            for number, member in enumerate(media, start=1):
+                keep(f'picture {number}', _zip_member(archive, member))
+            drawn = [n for n in archive.namelist() if re.search(r'/media/[^/]+\.(?:emf|wmf|svg)$', n, re.I)]
+            if drawn:
+                notes.append(f'{len(drawn)} drawing(s) in a vector format cannot be read')
+    elif extension == '.pdf':
+        from pypdf import PdfReader
+        for number, page in enumerate(PdfReader(io.BytesIO(data)).pages[:800], start=1):
+            before = len(found)
+            try:
+                for image in page.images:
+                    picture = image.image
+                    if picture is None or min(picture.size) < 80:
+                        continue
+                    picture.thumbnail((2200, 2200))
+                    out = io.BytesIO()
+                    picture.convert('RGB').save(out, 'JPEG', quality=85)
+                    keep(f'page {number}, picture {len(found) - before + 1}', out.getvalue())
+            except Exception:  # damaged or unusual picture formats raise many types
+                notes.append(f'page {number}: a picture could not be opened')
+            if len((page.extract_text() or '').strip()) < 20 and len(found) == before:
+                notes.append(f'page {number}: almost no text; it may be a drawing')
+    return found, notes[:40]
 
 
 def _text(data):
@@ -153,8 +202,8 @@ def extract(name, data):
         if total > MAX_TEXT:
             break
         kept.append(segment)
-    if not kept:
-        raise DocumentError('No text was found in the document. Scanned pages (images) cannot be read.')
+    if not kept and extension not in ('.pdf', '.docx', '.xlsx'):  # those may still hold pictures
+        raise DocumentError('No text was found in the document.')
     return KINDS[extension], kept
 
 
@@ -180,6 +229,9 @@ def find_rules(segments):
                 else:
                     rest = segment['text'][match.end():]
                 current = {'id': identifier, 'text': _clean(rest), 'location': segment['location'], 'status': 'proposed', 'origin': 'identifier'}
+                if not current['text'] or re.fullmatch(r'.{0,80}\s\d{1,3}', current['text']) and CONTENTS.search(segment['text']):
+                    current = None
+                    continue
                 if identifier in seen:
                     current['id'] = f'{identifier}#{sum(r["id"].split("#")[0] == identifier for r in rules) + 1}'
                 seen.add(identifier)
@@ -271,6 +323,7 @@ class RequirementStore:
         payload = dict(row.payload)
         if not with_text:
             payload.pop('segments', None)
+            payload.pop('pictures', None)
         return {'id': row.id, 'repo': row.repo, 'token': row.token, **payload}
 
     def list(self, repo):
@@ -296,12 +349,15 @@ class RequirementStore:
             raise HTTPException(409, 'This document is already uploaded for this project.')
         try:
             kind, segments = extract(name, data)
+            found, notes = pictures(name, data)
+            if not segments and not found:
+                raise DocumentError('No text and no pictures were found in the document.')
         except DocumentError as failure:
             raise HTTPException(422, str(failure)) from failure
         rules = find_rules(segments)
         document_id = uuid4().hex
         payload = {'name': name, 'kind': kind, 'size': len(data), 'sha256': digest, 'uploaded_at': now(), 'reviewed_at': None,
-                   'segment_count': len(segments), 'segments': segments, 'rules': rules,
+                   'segment_count': len(segments), 'segments': segments, 'rules': rules, 'pictures': found, 'picture_count': len(found), 'pictures_read': False, 'notes': notes, 'ai': None,
                    'found_by': 'identifiers' if rules and rules[0]['origin'] == 'identifier' else 'obligation sentences' if rules else 'none'}
         with self.engine.begin() as connection:
             connection.execute(self.documents.insert().values(id=document_id, repo=request.repo, payload=payload, token=uuid4().hex))
@@ -319,6 +375,50 @@ class RequirementStore:
                 payload={**row.payload, 'rules': [rule.model_dump() for rule in request.rules], 'reviewed_at': now()}, token=uuid4().hex))
             if changed.rowcount != 1:
                 raise HTTPException(409, 'These rules were changed in another window. Reload them before saving.')
+        return self.get(document_id)
+
+    def accepted(self, repo):
+        """Accepted rules of a project: what its tests are written against."""
+        return tuple({'id': r['id'], 'text': r['text'], 'document': d['name'], 'location': r['location']} for d in self.list(repo) for r in d['rules'] if r['status'] == 'accepted')
+
+    def read_with_ai(self, document_id):
+        """Pictures become text, then rules in free prose are proposed. Everything already decided stays as it is."""
+        import model_settings
+        import system_file_ai as ai
+        if not model_settings.reachable():
+            raise HTTPException(503, 'The company AI server is not reachable. The rules found so far can be used; run this step when the server is back.')
+        document = self.get(document_id, with_text=True)
+        segments, notes, read = list(document['segments']), list(document.get('notes') or []), document.get('pictures_read')
+        try:
+            if document.get('pictures') and not read:
+                model = ai.ocr_model()
+                if model:
+                    for picture in document['pictures']:
+                        segments += [{'location': picture['location'] + ' (read by AI)', 'text': line} for line in ai.read_picture(model, picture['data'])]
+                    read = True
+                else:
+                    notes.append('No model that reads pictures is installed on the AI server')
+            proposed, refused = ai.propose(segments)
+        except (ProviderError, ValueError) as failure:
+            raise HTTPException(502, str(failure)[:500]) from failure
+        with self.engine.begin() as connection:
+            row = connection.execute(select(self.documents).where(self.documents.c.id == document_id)).first()
+            if row is None:
+                raise HTTPException(404, 'This document was removed while it was being read.')
+            rules = list(row.payload['rules'])
+            known, used = [ai.squeeze(r['text']) for r in rules], {r['id'].upper() for r in rules}
+            number, added = 1, 0
+            for item in proposed:
+                if any(k and (k in item['quote'] or item['quote'] in k or k == ai.squeeze(item['text'])) for k in known) or len(rules) >= MAX_RULES:
+                    continue
+                while f'SYS-A{number}' in used:
+                    number += 1
+                used.add(f'SYS-A{number}')
+                rules.append({'id': f'SYS-A{number}', 'text': item['text'], 'location': item['location'][:120], 'status': 'proposed', 'origin': 'model'})
+                added += 1
+            connection.execute(update(self.documents).where(self.documents.c.id == document_id).values(token=uuid4().hex, payload={
+                **row.payload, 'rules': rules, 'segments': segments, 'pictures_read': bool(read), 'notes': list(dict.fromkeys(notes)),
+                'ai': {'at': now(), 'added': added, 'refused': refused}}))
         return self.get(document_id)
 
     def remove(self, document_id):
@@ -343,7 +443,7 @@ class RequirementStore:
                     for test in run.get('tests', []):
                         stamp = run.get('completed_at') or ''
                         if test.get('id') and stamp >= latest.get(test['id'], ('', None))[0]:
-                            latest[test['id']] = (stamp, test.get('status'))
+                            latest[test['id']] = (stamp, test.get('status'), (test.get('detail') or '')[:600])
             for suite in service.list_suites(repo):
                 if suite['state'] != 'approved':
                     continue
@@ -361,7 +461,8 @@ class RequirementStore:
                         for name in names:
                             test_id = next((t for t in latest if t.endswith(f['path'] + '::' + name)), None)
                             links[identifier].append({'suite_id': suite['id'], 'path': f['path'], 'test': name,
-                                                      'status': latest[test_id][1] if test_id else 'not run'})
+                                                      'status': latest[test_id][1] if test_id else 'not run',
+                                                      'detail': latest[test_id][2] if test_id and latest[test_id][1] in ('failed', 'error') else ''})
         rows = []
         for document, rule in accepted:
             tests = links.get(rule['id'], [])
@@ -391,6 +492,11 @@ def create_requirements_router(store, connected, service):
     def trace(repo: str):
         connected(repo)
         return store.trace(repo, service)
+
+    @router.post('/{document_id}/read')
+    def read_with_ai(document_id: str):
+        connected(store.get(document_id)['repo'])
+        return store.read_with_ai(document_id)
 
     @router.get('/{document_id}')
     def document(document_id: str):

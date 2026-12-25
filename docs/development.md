@@ -38,6 +38,7 @@ Do not start a second backend if an existing process owns that port. OpenAPI is 
 | Variable | Behavior |
 |---|---|
 | OLLAMA_BASE_URL | Company model base URL; default http://10.11.3.181:11434 |
+| TRACEFOLD_OCR_MODEL | Model that reads pictures and scanned pages of a system file; default: the first installed model with "ocr" in its name |
 | TRACEFOLD_TEST_MODEL | Fallback generation model when none is saved from the UI; default qwen3-coder:30b ([selection record](validation/model-selection-2026-11-30.md)) |
 | TRACEFOLD_REVIEW_MODEL | Fallback PR-review and file-workbench model; default qwen3-coder:30b |
 | TRACEFOLD_TRIAGE_MODEL | Fallback model that judges failures; default qwen3.5:35b-a3b ([why](validation/draft-quality-2026-11-30.md)) |

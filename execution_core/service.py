@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from sqlalchemy import Column, JSON, MetaData, String, Table, select, update
 
-from .contracts import PROGRESS, Policy, ProviderError, identity, reconcile, checked_payload, report
+from .contracts import PROGRESS, SYSTEM_RULES, Policy, ProviderError, identity, reconcile, checked_payload, report
 
 
 def now():
@@ -334,7 +334,12 @@ class ExecutionService:
         provider = self.provider(profile["provider_id"])
         if provider.version != profile["provider_version"]:
             raise ProviderError("Provider version changed. Create and approve a new profile.")
+        SYSTEM_RULES.set(tuple(self.rules_for(profile["repo"])) if profile.get("repo") else ())
         return provider
+
+    def rules_for(self, repo):
+        """Accepted system-file rules of a project; the application connects its store here."""
+        return ()
 
     def _policy_for(self, profile):
         return Policy(**profile.get('policy', asdict(self.policy)))

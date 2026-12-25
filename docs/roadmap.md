@@ -58,7 +58,9 @@ Available for trial in the app. Choose a firmware folder or repository and Trace
 | Upload the system file (Word, PDF, Excel, text); rules with identifiers (REQ-12, SRS-3.1...) are found exactly, other "shall / must / يجب" sentences are suggested | Done |
 | A person accepts, edits, rejects or adds each rule; nothing counts before that | Done |
 | Traceability: each accepted rule shows the approved tests that name it and whether they passed in the latest run | Done |
-| AI reading of free-form specifications (rules without identifiers or "shall") | Open, needs the company model server |
+| Firmware tests written against the accepted rules; a test that states a rule is never changed to match the code | Built and tried with a stand-in AI server; quality with the company models is open |
+| AI reading of free prose and of pictures or scanned pages (OCR model such as DeepSeek-OCR); a proposed rule is refused unless its sentence is in the document | Built and tried with a stand-in AI server; quality with the company models is open |
+| Vector drawings and rules shown only as a diagram | Not read; the page is listed so a person can add the rule |
 
 ## Phase 3: Team service
 

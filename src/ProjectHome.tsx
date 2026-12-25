@@ -29,6 +29,8 @@ export function ProjectNavigation({repo,active,language}:{repo:string;active:'ov
 
 type ModuleTarget={id:string;label:string;description:string}
 
+type Found={source:any;provider_id:string;discovery:any;accepted?:number}
+
 export function ProjectHome({repo}:{repo:string}){
   const [activity,setActivity]=useState<ExecutionActivity>()
   const [profiles,setProfiles]=useState<ExecutionProfile[]>([])
@@ -46,6 +48,7 @@ export function ProjectHome({repo}:{repo:string}){
   const [descriptions,setDescriptions]=useState<Record<string,string>>({})
   const [depth,setDepth]=useState<'quick'|'thorough'>()
   const [job,setJob]=useState<Job>()
+  const [found,setFound]=useState<Found>()
 
   useEffect(()=>{
     let active=true;setLoading(true);setActionError('')
@@ -102,7 +105,28 @@ export function ProjectHome({repo}:{repo:string}){
   const chosenDepth:'quick'|'thorough'=depth??(targets.length>10?'quick':'thorough')
   const estimate=targets.length?(chosenDepth==='quick'?`about ${Math.max(1,Math.round(targets.length*1))} minute${targets.length>1?'s':''}`:`about ${targets.length*2}–${targets.length*4} minutes`):''
 
-  async function handleAutoPipeline(){
+  // Before the first test: say what kind of project was found, and ask firmware projects for their system file.
+  async function start(){
+    setActionError('');setActionMessage('')
+    try{
+      setActionBusy('Looking at the project…')
+      const ref=repo.startsWith('local/')?'local':'main'
+      const [disc,docs]=await Promise.all([api<Found>('executions/discover',{repo,ref,provider_id:'auto',component:'.'},'POST'),
+        api<{rules:{status:string}[]}[]>('requirements?repo='+encodeURIComponent(repo)).catch(()=>[])])
+      const accepted=docs.reduce((n,d)=>n+d.rules.filter(r=>r.status==='accepted').length,0)
+      if(profile&&profile.provider_id===disc.provider_id&&(disc.provider_id!=='c-host'||accepted)){setActionBusy('');void handleAutoPipeline(disc);return}
+      setFound({...disc,accepted})
+    }catch(e){setActionError(e instanceof Error?e.message:String(e))}finally{setActionBusy('')}
+  }
+
+  async function changeKind(kind:string){
+    setActionBusy('Reading the project again…');setActionError('')
+    try{setFound({...await api<Found>('executions/discover',{repo,ref:repo.startsWith('local/')?'local':'main',provider_id:kind,component:'.'},'POST'),accepted:found?.accepted||0})}
+    catch(e){setActionError(e instanceof Error?e.message:String(e))}finally{setActionBusy('')}
+  }
+
+  async function handleAutoPipeline(known?:Found){
+    setFound(undefined)
     setActionError('');setActionMessage('')
     try{
       // A folder on this computer changes as people edit it: always test its current files.
@@ -110,7 +134,7 @@ export function ProjectHome({repo}:{repo:string}){
       if(!activeProf){
         setActionBusy('Step 1 of 3 · Reading the project and detecting its language and setup…')
         const targetRef = repo.startsWith('local/') ? 'local' : 'main'
-        const disc=await api<{source:any;provider_id:string;discovery:any}>('executions/discover',{repo,ref:targetRef,provider_id:'auto',component:'.'},'POST')
+        const disc=known||await api<Found>('executions/discover',{repo,ref:targetRef,provider_id:'auto',component:'.'},'POST')
         const defaultCfg = disc.discovery?.recommended_config || {
           component_root:'.',
           runtime:disc.discovery?.recommended_runtime||'3.11',
@@ -233,13 +257,25 @@ export function ProjectHome({repo}:{repo:string}){
           {chosenDepth==='thorough'&&<span className="type-chip extra" title="extra tests for code the first tests did not reach">✓ Coverage gaps</span>}
           {!profile&&<span className="test-types-note">More types are added once the language is detected (Python, or C/C++ firmware with hardware fakes and memory checks).</span>}
         </div>
-        <button className={'button '+(drafts.length?'secondary':'primary-cta')} disabled={!!actionBusy||!!job} onClick={handleAutoPipeline}>
+        <button className={'button '+(drafts.length?'secondary':'primary-cta')} disabled={!!actionBusy||!!job} onClick={()=>void start()}>
           {job?'Working…':profile?.environment?'Generate new tests':'Start: generate tests'}
         </button>
         {latestRun?.suite_id&&<button className="button secondary" disabled={!!actionBusy} onClick={handleExportLocal}>Save tests into my project</button>}
         {latestRun?.suite_id&&!repo.startsWith('local/')&&<button className="button secondary" disabled={!!actionBusy} onClick={handlePushGitHub}>Open a GitHub pull request</button>}
         {estimate&&!job&&<p className="field-help estimate-note">{targets.length} file{targets.length>1?'s':''} · {estimate} the first time; unchanged files are reused next time.</p>}
       </div>
+      {found&&<div className="notice" role="region" aria-label="What was found" style={{marginTop:'16px'}}>
+        <h3>Found: {found.provider_id==='c-host'?'embedded firmware (C/C++)':'a Python project'}</h3>
+        {found.provider_id==='c-host'&&<p>{found.discovery.chip?'Chip '+found.discovery.chip+' · ':''}{found.discovery.chip_family} · {found.discovery.testable_modules} files to test</p>}
+        <label htmlFor="project-kind">Not right? Change the kind of project</label>
+        <select id="project-kind" value={found.provider_id} disabled={!!actionBusy} onChange={e=>void changeKind(e.target.value)}><option value="c-host">Embedded firmware (C/C++)</option><option value="python-pytest">Python</option></select>
+        {found.provider_id==='c-host'&&(found.accepted?<p><b>System file ready:</b> {found.accepted} accepted rule(s) will be the expected behaviour.</p>
+          :<p><b>The system file says what the device should do.</b> Without it, the tests can only compare the code with itself. Upload it, accept its rules, then start here again.</p>)}
+        <div className="action-group">
+          {found.provider_id==='c-host'&&!found.accepted&&<a className="button primary-cta" href={'#requirements/'+encodeURIComponent(repo)}>Add the system file</a>}
+          <button className={'button '+(found.provider_id==='c-host'&&!found.accepted?'secondary':'primary-cta')} disabled={!!actionBusy||!!job} onClick={()=>void handleAutoPipeline(found)}>{found.provider_id==='c-host'&&!found.accepted?'Continue without it':'Yes, start'}</button>
+          <button className="button secondary" onClick={()=>setFound(undefined)}>Cancel</button></div>
+      </div>}
       <details className="advanced-settings" style={{marginTop:'16px'}}>
         <summary>Advanced: AI models, environment and choosing files</summary>
         <div style={{display:'grid',gap:'12px',marginTop:'12px'}}>

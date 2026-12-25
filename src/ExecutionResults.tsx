@@ -1,3 +1,4 @@
+import {RuleResults} from './RuleResults'
 import {ErrorNotice} from './ErrorNotice'
 import {runJob,type Job} from './jobs'
 import {JobProgress} from './JobProgress'
@@ -333,6 +334,7 @@ ${failing.length?`<h2>Problems to fix (${failing.length})</h2><ul>${rows}</ul>`:
         </button>
       </div>
     </section>}
+    {profile.provider_id==='c-host'&&<RuleResults repo={profile.repo}/>}
     {(()=>{const ub=run.findings?.undefined_behaviour||[];const sa=(run.findings?.static_analysis||[]).filter(f=>f.severity!=='style'&&f.severity!=='information');if(!ub.length&&!sa.length)return null
       return <section className="surface"><div className="section-heading"><div><p className="eyebrow">Found while checking</p><h2>Risky code to look at</h2></div></div>
         <p className="field-help">These are not failed tests. They are places where the code did something unsafe while running, or patterns a code checker flagged without running it. Each one is worth a look by the engineer who owns the file.</p>

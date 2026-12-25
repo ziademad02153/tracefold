@@ -99,7 +99,7 @@ For **C/C++ firmware**, these are added:
 
 ## System file and traceability
 
-Upload the product's system file (Word, PDF, Excel or text) on the **System file** tab. Tracefold reads it on this computer: rules with identifiers such as `REQ-12` or `SRS-3.1` are found exactly, and sentences with "shall", "must" or "يجب" are suggested as rules. A person accepts, edits, rejects or adds each rule; nothing counts before that. For every accepted rule the page then shows which approved tests check it (a test counts when its name, the comment above it, its body or its scenario names the rule) and whether they passed in the latest run, so untested and failing requirements stand out.
+Upload the product's system file (Word, PDF, Excel or text) on the **System file** tab. It is the **expected** behaviour: tests of firmware projects are written against its accepted rules, and when the code disagrees the rule wins and the result shows expected and actual side by side. Without a system file Tracefold still finds crashes, memory errors and overflows, and says that the results are not compared with a system file. Python projects do not need one. Tracefold reads the text on this computer: rules with identifiers such as `REQ-12` or `SRS-3.1` are found exactly, and sentences with "shall", "must" or "يجب" are suggested as rules. A person accepts, edits, rejects or adds each rule; nothing counts before that. For every accepted rule the page then shows which approved tests check it (a test counts when its name, the comment above it, its body or its scenario names the rule) and whether they passed in the latest run, so untested and failing requirements stand out.
 
 ## Proven on real projects
 

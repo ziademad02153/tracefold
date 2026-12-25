@@ -1043,9 +1043,11 @@ class CHostProvider:
         modules = {self.module_of(f['content']) for f in files if any(f['path'] == i['path'] for i in items)}
         generated = [f for f in files if any(f['path'] == i['path'] for i in items)]
         traces = self._trace(snapshot, config, environment, generated, items) if generated else {}
-        from .cpp_generation import C_JUDGE, comment_text, ground_verdicts
+        from .cpp_generation import C_JUDGE, comment_text, ground_verdicts, keep_system_rules
         result = triage(source_context(snapshot, config, [m for m in modules if m]), files, items, policy.generation_seconds, traces, reasoned=True, guidance=C_JUDGE)
         result['items'] = ground_verdicts(result['items'], comment_text(snapshot, config, [m for m in modules if m]))
+        for f in files:
+            keep_system_rules([i for i in result['items'] if any(x['test'] == i.get('test') and x['path'] == f['path'] for x in items)], f['content'])
         return result
 
     def measure_strength(self, snapshot, config, environment, suite, policy):

@@ -5,8 +5,8 @@ import {ErrorNotice} from './ErrorNotice'
 import {timeLabel} from './executionUi'
 
 type Rule={id:string;text:string;location:string;status:'proposed'|'accepted'|'rejected';origin:string}
-type RequirementDocument={id:string;repo:string;token:string;name:string;kind:string;size:number;uploaded_at:string;reviewed_at:string|null;found_by:string;rules:Rule[]}
-type TraceRow={id:string;text:string;document:string;location:string;state:string;tests:{suite_id:string;path:string;test:string;status:string}[]}
+type RequirementDocument={id:string;repo:string;token:string;name:string;kind:string;size:number;uploaded_at:string;reviewed_at:string|null;picture_count?:number;pictures_read?:boolean;notes?:string[];ai?:{added:number;refused:number}|null;found_by:string;rules:Rule[]}
+type TraceRow={id:string;text:string;document:string;location:string;state:string;tests:{suite_id:string;path:string;test:string;status:string;detail?:string}[]}
 type Trace={rules:TraceRow[];counts:Record<string,number>;accepted:number;linking:string}
 
 const STATE_TEXT:Record<string,string>={passing:'Holds (tests pass)',failing:'Broken (a test fails)','partly run':'Partly checked','not run':'Tests not run yet','no test':'No test yet'}
@@ -71,9 +71,13 @@ export function Requirements({repo}:{repo:string}){
       {!loading&&!documents.length&&<div className="empty-state"><p>No system file yet. Rules with identifiers such as REQ-12 or SRS-3.1 are found exactly; without identifiers, sentences with “shall”, “must” or “يجب” are suggested as rules.</p></div>}
       {documents.map(doc=>{const rules=rulesOf(doc),c=counts(rules),dirty=!!drafts[doc.id];return <article className="environment-row requirement-doc" key={doc.id}>
         <div><h3>{doc.name}</h3><p>{doc.kind} · {rules.length} rule{rules.length===1?'':'s'} found from {doc.found_by} · uploaded {timeLabel(doc.uploaded_at)}{doc.reviewed_at?' · reviewed '+timeLabel(doc.reviewed_at):' · not reviewed yet'}</p>
+          {!!doc.picture_count&&!doc.pictures_read&&<p className="notice">{doc.picture_count} picture(s) or scanned page(s) are not read yet. “Find more rules with AI” reads them when the AI server is available.</p>}
+          {doc.ai&&<p className="muted">The AI proposed {doc.ai.added} more rule(s){doc.ai.refused?'; '+doc.ai.refused+' were refused because their sentence is not in the document':''}.</p>}
+          {!!doc.notes?.length&&<details><summary>Places that could not be read ({doc.notes.length})</summary><ul>{doc.notes.map(n=><li key={n}>{n}</li>)}</ul></details>}
           <p className="muted">{c.accepted} accepted · {c.rejected} rejected · {c.proposed} waiting for your decision</p></div>
         <div className="action-group">
           <button className="button secondary" onClick={()=>setOpen(open===doc.id?'':doc.id)} aria-expanded={open===doc.id}>{open===doc.id?'Hide rules':'Review rules'}</button>
+          <button className="button secondary" disabled={!!busy||!!drafts[doc.id]} onClick={()=>void act('The AI is reading '+doc.name+'. A long file can take several minutes',()=>api('requirements/'+doc.id+'/read',{}))}>Find more rules with AI</button>
           <button className="button danger-outline" disabled={!!busy} onClick={()=>{if(window.confirm('Remove '+doc.name+' and its rules from Tracefold? The file on your computer is not changed.'))void act('Removing '+doc.name,()=>api('requirements/'+doc.id,{},'DELETE'))}}>Remove</button></div>
         {open===doc.id&&<div className="requirement-review" style={{flexBasis:'100%'}}>
           {!rules.length&&<p className="empty-state">No rules were found in this document. Add them by hand below.</p>}
@@ -105,7 +109,7 @@ export function Requirements({repo}:{repo:string}){
         <table className="clean-table"><thead><tr><th scope="col">Rule</th><th scope="col">Text</th><th scope="col">State</th><th scope="col">Tests</th></tr></thead><tbody>
           {trace.rules.map(row=><tr key={row.id+row.document}><td><b>{row.id}</b></td><td dir="auto">{row.text}<div className="muted">{row.document} · {row.location}</div></td>
             <td><span className={'status-badge trace-'+row.state.replace(' ','-')}>{STATE_TEXT[row.state]||row.state}</span></td>
-            <td>{row.tests.length?<ul className="plain-list">{row.tests.map(t=><li key={t.suite_id+t.path+t.test}><code>{t.test}</code> · {t.status}</li>)}</ul>:'—'}</td></tr>)}
+            <td>{row.tests.length?<ul className="plain-list">{row.tests.map(t=><li key={t.suite_id+t.path+t.test}><code>{t.test}</code> · {t.status}{t.detail&&<div dir="auto"><b>What happened:</b> {t.detail.slice(0,240)}</div>}</li>)}</ul>:'—'}</td></tr>)}
         </tbody></table>
         <p className="muted">{trace.linking}</p></>}
     </section>}

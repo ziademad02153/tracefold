@@ -410,6 +410,7 @@ from board_api import create_board_router
 from requirements_store import RequirementStore, create_requirements_router
 
 requirement_store = RequirementStore(engine)
+execution_service.rules_for = requirement_store.accepted
 app.include_router(create_board_router(connected, lambda r: LOCAL_PROJECTS.get(r)))
 app.include_router(create_requirements_router(requirement_store, connected, execution_service))
 

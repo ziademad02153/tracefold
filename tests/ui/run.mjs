@@ -152,6 +152,21 @@ try{
     if(path==='executions/profiles')return {json:[{...state.profile,repo:'local/oven',provider_id:'c-host'}]}
   })
 
+  await test('Starting a firmware project says what was found and asks for the system file',async p=>{
+    await go(p,'project/'+encodeURIComponent('local/oven'))
+    await p.getByRole('button',{name:/tests/i}).filter({hasText:/Start|generate|again/i}).first().click()
+    await p.getByText('Found: embedded firmware (C/C++)').waitFor()
+    await p.getByText(/Chip STM32F103C8/).waitFor()
+    assert.match(await p.getByRole('link',{name:'Add the system file'}).getAttribute('href'),/^#requirements/)
+    assert(await p.getByRole('button',{name:'Continue without it'}).isVisible())
+  },({path})=>{
+    if(path==='executions/discover')return {json:{source:{revision:'local',file_count:2},provider_id:'c-host',discovery:{chip:'STM32F103C8',chip_family:'ARM Cortex-M',testable_modules:24,recommended_config:{}}}}
+    if(path==='requirements')return {json:[]}
+    if(path==='board')return {json:{images:[]}}
+    if(path==='executions/profiles')return {json:[]}
+    if(path==='executions/suites')return {json:[]}
+  })
+
   const systemFile=({path,method,body,state})=>{
     const rule={id:'SYS-1',text:'The motor shall stop when the door opens.',location:'line 1',status:'proposed',origin:'document'}
     if(path==='requirements'&&method==='POST'){state.uploaded=body;state.doc={id:'doc1',repo,token:'t1',name:body.name,kind:'Text',size:40,uploaded_at:'2026-12-25T10:00:00Z',reviewed_at:null,found_by:'identifiers',rules:[rule]};return {json:state.doc}}

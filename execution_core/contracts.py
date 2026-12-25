@@ -10,6 +10,9 @@ import json
 # Outside a job the reporter is absent and reports are ignored.
 PROGRESS = ContextVar('tracefold_progress', default=None)
 
+# What the product must do: rules of its system file that a person accepted. Bound per operation by the service.
+SYSTEM_RULES = ContextVar('tracefold_system_rules', default=())
+
 
 def report(stage, message, current=None, total=None):
     reporter = PROGRESS.get()
