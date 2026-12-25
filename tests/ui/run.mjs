@@ -191,6 +191,30 @@ try{
     assert(await p.getByRole('button',{name:/Approve/}).first().isVisible())
   })
 
+  const firmwareDraft=file=>({path,state})=>path==='executions/suites'?{json:[{...state.suites[0],files:[file],metadata:{title:'Oven',
+    scenarios:[{name:'test_off',description:'The heater stops at 90.'},{name:'test_on',description:'The heater runs below 90.'},{name:'Heater.StopsAt90',description:'The heater stops at 90.'}],
+    self_check:[{path:file.path,rounds:0,repaired:[],dropped:[],preview:{test_off:{status:'failed',summary:'Expected 0 Was 1'},test_on:{status:'passed',summary:''},'Heater.StopsAt90':{status:'failed',summary:'Expected 0'}}}]}}]}:undefined
+  await test('C firmware tests can be reviewed one by one',async p=>{
+    await go(p,`execution/${profile.id}/generate/draft-one`)
+    await p.getByText('Needs your decision · 1').waitFor()
+    await p.getByText('Already works · 1').waitFor()
+    // Unsaved decisions must not be lost by approving.
+    const approve=p.getByRole('button',{name:/^Approve/})
+    assert(await approve.isEnabled())
+    await p.getByText('No, remove this test').first().click()
+    await p.getByText(/Press “Save my 1 decision” above first/).waitFor()
+    assert(await approve.isDisabled())
+    await p.getByRole('button',{name:'Clear decisions'}).click()
+    await p.getByText(/above first; then you can approve/).waitFor({state:'detached'})
+    assert(await approve.isEnabled())
+    assert(await p.getByText('The heater stops at 90.').first().isVisible())
+  },firmwareDraft({path:'tests/test_src_heat_abc123.c',content:'#include "unity.h"\nvoid test_off(void) { TEST_FAIL(); }\nvoid test_on(void)\n{\n}\n'}))
+
+  await test('C++ firmware tests can be reviewed one by one',async p=>{
+    await go(p,`execution/${profile.id}/generate/draft-one`)
+    await p.getByText('Needs your decision · 1').waitFor()
+  },firmwareDraft({path:'tests/test_src_heat_abc123.cpp',content:'#include <gtest/gtest.h>\nTEST(Heater, StopsAt90) { FAIL(); }\n'}))
+
   await test('Keyboard skip link reaches main content',async p=>{
     await go(p,'projects')
     await p.getByRole('link',{name:'Skip to content'}).focus()

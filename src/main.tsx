@@ -215,7 +215,7 @@ function App() {
 
         {connectMode === 'local' ? <>
           <h2>Add a project folder</h2>
-          <p>Paste the path of a Python project folder on this computer (e.g. <code>E:\Projects\MyApp</code>, <code>C:\Users\...\app</code>, or <code>./my_app</code>). Tracefold reads the code, writes draft tests for you to review, and runs them in a separate environment so your own setup is not changed.</p>
+          <p>Paste the path of a project folder on this computer: C/C++ firmware or Python (e.g. <code>E:\Projects\MyApp</code>, <code>C:\Users\...\app</code>, or <code>./my_app</code>). Tracefold reads the code, writes draft tests for you to review, and runs them in a separate environment so your own setup is not changed.</p>
           <label htmlFor="repo-url">Folder path</label>
           <div className="row">
             <input id="repo-url" disabled={pending} required placeholder="E:\Projects\MyApp or ./path" value={repoInput} onChange={event => setRepoInput(event.target.value)} />

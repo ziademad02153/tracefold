@@ -19,8 +19,8 @@ from .cpp_repository import (HEADER_EXT, NOT_TESTED, SOURCE_EXT, is_test_path, i
 
 MAX_REPAIR_ROUNDS = 2
 TEST_DIRECTORY = 'tracefold_tests'
-UNITY_TEST = re.compile(r'^[ \t]*void[ \t]+(test_\w+)[ \t]*\([ \t]*(?:void)?[ \t]*\)[ \t]*\{', re.M)
-GTEST_TEST = re.compile(r'^[ \t]*(?:TEST|TEST_F)[ \t]*\([ \t]*(\w+)[ \t]*,[ \t]*(\w+)[ \t]*\)[ \t]*\{', re.M)
+UNITY_TEST = re.compile(r'^[ \t]*void[ \t]+(test_\w+)[ \t]*\([ \t]*(?:void)?[ \t]*\)\s*\{', re.M)
+GTEST_TEST = re.compile(r'^[ \t]*(?:TEST|TEST_F)[ \t]*\([ \t]*(\w+)[ \t]*,[ \t]*(\w+)[ \t]*\)\s*\{', re.M)
 CHECKS = re.compile(r'\b(TEST_ASSERT\w*|TEST_FAIL\w*|EXPECT_\w+|ASSERT_\w+|FAIL)\s*\(')
 TIMEOUT = 'The test did not finish within'
 

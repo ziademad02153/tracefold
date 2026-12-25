@@ -129,6 +129,10 @@ class SystemFileTests(unittest.TestCase):
         self.assertIn('CHECK: the rule says 30', described['test_fan'])
         self.assertEqual(result['metadata']['system_file']['without_test'], ['REQ-3'])
 
+    def test_a_brace_on_its_own_line_is_still_a_test(self):
+        self.assertEqual(gen.test_names('#include "unity.h"\nvoid test_a(void);\nvoid test_a(void)\n{\n}\n'), ['test_a'])
+        self.assertEqual(gen.test_names('#include <gtest/gtest.h>\nTEST(Heater, Stops)\n{\n}\n'), ['Heater.Stops'])
+
     def test_python_and_projects_without_rules_are_unchanged(self):
         self.assertEqual(SYSTEM_RULES.get(), ())
         self.assertEqual(gen.system_rules('int x;'), [])

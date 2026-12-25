@@ -1,4 +1,4 @@
-import {useMemo,useState} from 'react'
+import {useEffect,useMemo,useState} from 'react'
 import type {RepositorySuite} from './executionTypes'
 import {VerdictNote,type FailureVerdict} from './Verdict'
 
@@ -10,17 +10,23 @@ type Decision={kind:'keep'|'reject'|'correct';text:string}
 function moduleOf(file:string){
   const base=file.split('/').at(-1)||file
   const m=base.match(/^test_tracefold_(.+?)_[0-9a-f]{6}(?:_paths|_extra_[0-9a-f]{6})?\.py$/)
-  return m?m[1].replace(/^src_/,''):base
+  if(m)return m[1].replace(/^src_/,'')
+  const c=base.match(/^test_(.+?)_[0-9a-f]{6}(?:_\w+)?\.(?:c|cc|cpp)$/)
+  return c?c[1].replace(/^src_/,''):base
 }
 
-export function testNames(code:string){return [...code.matchAll(/^(?:async\s+)?def\s+(test_\w+)\s*\(/gm)].map(m=>m[1])}
+/** Test names in the order they are written: Python functions, Unity functions (C) and GoogleTest cases (C++, "Suite.Name"). */
+export function testNames(code:string){
+  return [...code.matchAll(/^(?:async\s+)?def\s+(test_\w+)\s*\(|^[ \t]*void[ \t]+(test_\w+)[ \t]*\([ \t]*(?:void)?[ \t]*\)\s*\{|^[ \t]*TEST(?:_F)?[ \t]*\([ \t]*(\w+)[ \t]*,[ \t]*(\w+)[ \t]*\)\s*\{/gm)]
+    .map(m=>m[1]||m[2]||m[3]+'.'+m[4])
+}
 
 /**
  * Review generated tests as behaviour statements. Each draft was already run
  * against the current code, so the reviewer sees which expectations the code
  * meets today and, for the rest, an assessment of which side is likely wrong.
  */
-export function BehaviourReview({suite,locked,onApply}:{suite:RepositorySuite;locked:boolean;onApply:(rejected:string[],corrections:Record<string,string>)=>Promise<void>}){
+export function BehaviourReview({suite,locked,onApply,onPending}:{suite:RepositorySuite;locked:boolean;onPending:(unsaved:number)=>void;onApply:(rejected:string[],corrections:Record<string,string>)=>Promise<void>}){
   const descriptions=useMemo(()=>Object.fromEntries(((suite.metadata.scenarios as {name:string;description:string}[]|undefined)||[]).map(s=>[s.name,s.description])),[suite])
   const checks=useMemo(()=>Object.fromEntries(((suite.metadata.self_check as SelfCheck[]|undefined)||[]).map(c=>[c.path,c])),[suite])
   const [decisions,setDecisions]=useState<Record<string,Decision>>({})
@@ -31,6 +37,9 @@ export function BehaviourReview({suite,locked,onApply}:{suite:RepositorySuite;lo
   const repaired=Object.values(checks).reduce((n,c)=>n+c.repaired.length,0)
   const dropped=Object.values(checks).flatMap(c=>c.dropped)
   const decided=Object.entries(decisions).filter(([,d])=>d.kind!=='keep')
+  // Approving with unsaved decisions would lock tests the reviewer just rejected, so the page is told about them.
+  useEffect(()=>{onPending(decided.length)},[decided.length])
+  useEffect(()=>()=>onPending(0),[])
   const invalid=decided.some(([,d])=>d.kind==='correct'&&!d.text.trim())
   const set=(id:string,d:Partial<Decision>)=>setDecisions(v=>({...v,[id]:{...(v[id]??{kind:'keep',text:''}),...d}}))
 
