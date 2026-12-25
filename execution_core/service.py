@@ -1,13 +1,18 @@
 """Own profiles, dispatch and persistence; concrete providers are injected."""
 from datetime import datetime, timezone
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import asdict
+from datetime import timedelta
+from threading import Event, Thread
 from time import time
 from uuid import uuid4
 
-from sqlalchemy import Column, JSON, MetaData, String, Table, select, update
+from sqlalchemy import Column, JSON, MetaData, String, Table, delete, select, update
 
 from .contracts import PROGRESS, SYSTEM_RULES, Policy, ProviderError, identity, reconcile, checked_payload, report
+
+SUITE_BYTES = 40_000_000  # a Thorough draft of a large project holds many test files, each stored with its file's results as well
 
 
 def now():
@@ -27,6 +32,9 @@ class ExecutionService:
                           Column("profile_id", String), Column("payload", JSON))
         self.suites = Table('execution_suites', metadata, Column('id',String,primary_key=True),
                             Column('repo',String), Column('payload',JSON), Column('state',String),Column('token',String))
+        # Finished files of a check that is still running, so a stop or a restart does not lose hours of work.
+        self.finished = Table('execution_finished_modules', metadata, Column('id', String, primary_key=True), Column('repo', String),
+                              Column('created_at', String), Column('payload', JSON))
         metadata.create_all(engine)
 
     def release_interrupted(self):
@@ -115,14 +123,18 @@ class ExecutionService:
             if source.public()!=profile['source']:
                 raise ProviderError('Source identity changed.')
             # Reuse data is passed alongside the request but never stored in it (it is large and derived).
-            proposal=checked_payload(provider.generate_suite(source,profile['config'],profile['environment'],{**request,'reuse':reuse or {}},suite_id,self._policy_for(profile)),self.policy.output_bytes)
-            proposal=checked_payload(provider.validate_suite(source,profile['config'],proposal,suite_id),self.policy.output_bytes)
+            asked={**request,'reuse':reuse or {},'checkpoint':lambda item:self._keep(profile['repo'],item)}
+            with self._alive_during(profile_id, token):
+                proposal=checked_payload(provider.generate_suite(source,profile['config'],profile['environment'],asked,suite_id,self._policy_for(profile)),SUITE_BYTES)
+            proposal=checked_payload(provider.validate_suite(source,profile['config'],proposal,suite_id),SUITE_BYTES)
             payload={**proposal,'contract_version':1,'provider_id':profile['provider_id'],'provider_version':profile['provider_version'],
                      'origin_profile_id':profile_id,'origin_source':profile['source'],'origin_environment_id':profile['environment']['id'],
                      'request':request,'created_at':now(),'approved_at':None,'edited':False}
             payload['suite_hash']=identity(self._suite_definition(payload))
             with self.engine.begin() as connection:
                 connection.execute(self.suites.insert().values(id=suite_id,repo=profile['repo'],payload=payload,state='draft',token=uuid4().hex))
+                held=[self._finished_id(profile['repo'],item) for item in proposal['metadata'].get('module_results') or []]
+                connection.execute(delete(self.finished).where(self.finished.c.id.in_(held)))  # the draft holds these now
         finally:
             PROGRESS.reset(beat)
             with self.engine.begin() as connection:
@@ -135,8 +147,10 @@ class ExecutionService:
             raise ProviderError('Only the exact unapproved draft can be edited. Create a new draft for an approved suite.')
         profile=self.get(suite['origin_profile_id'])
         source=self.snapshots(suite['repo'],suite['origin_source']['revision'])
-        checked_payload({'files':files},self.policy.output_bytes)
-        proposal=checked_payload(self._provider_for(profile).validate_suite(source,profile['config'],{'files':files,'metadata':suite['metadata']},key),self.policy.output_bytes)
+        checked_payload({'files':files},SUITE_BYTES)
+        provider=self._provider_for(profile)
+        metadata=provider.edited_metadata(suite,files) if hasattr(provider,'edited_metadata') else suite['metadata']
+        proposal=checked_payload(provider.validate_suite(source,profile['config'],{'files':files,'metadata':metadata},key),SUITE_BYTES)
         payload={k:v for k,v in suite.items() if k not in ('id','repo','state')}
         payload.update(proposal)
         payload.update({'edited':True,'edited_at':now()})
@@ -162,7 +176,7 @@ class ExecutionService:
         checked_payload({'rejected':rejected,'corrections':corrections},50000)
         source=self.snapshots(suite['repo'],suite['origin_source']['revision'])
         proposal=provider.review_suite(source,profile['config'],profile['environment'],suite,rejected,corrections,self._policy_for(profile))
-        proposal=checked_payload(provider.validate_suite(source,profile['config'],proposal,key),self.policy.output_bytes)
+        proposal=checked_payload(provider.validate_suite(source,profile['config'],proposal,key),SUITE_BYTES)
         payload={k:v for k,v in suite.items() if k not in ('id','repo','state')}
         payload.update(proposal)
         payload.update({'edited':True,'edited_at':now()})
@@ -193,7 +207,8 @@ class ExecutionService:
         beat=self._heartbeat(profile_id)
         try:
             source=self.snapshots(profile['repo'],profile['source']['revision'])
-            result=checked_payload(provider.measure_strength(source,profile['config'],profile['environment'],suite,self._policy_for(profile)),self.policy.output_bytes)
+            with self._alive_during(profile_id, token):
+                result=checked_payload(provider.measure_strength(source,profile['config'],profile['environment'],suite,self._policy_for(profile)),SUITE_BYTES)
         finally:
             PROGRESS.reset(beat)
             with self.engine.begin() as connection:
@@ -220,8 +235,9 @@ class ExecutionService:
         beat=self._heartbeat(profile_id)
         try:
             source=self.snapshots(profile['repo'],profile['source']['revision'])
-            proposal=checked_payload(provider.strengthen_suite(source,profile['config'],profile['environment'],suite,strength,self._policy_for(profile),new_id),self.policy.output_bytes)
-            proposal=checked_payload(provider.validate_suite(source,profile['config'],proposal,new_id),self.policy.output_bytes)
+            with self._alive_during(profile_id, token):
+                proposal=checked_payload(provider.strengthen_suite(source,profile['config'],profile['environment'],suite,strength,self._policy_for(profile),new_id),SUITE_BYTES)
+            proposal=checked_payload(provider.validate_suite(source,profile['config'],proposal,new_id),SUITE_BYTES)
             payload={**proposal,'contract_version':1,'provider_id':profile['provider_id'],'provider_version':profile['provider_version'],
                      'origin_profile_id':profile_id,'origin_source':profile['source'],'origin_environment_id':profile['environment']['id'],
                      'request':{'strengthen':suite_id},'created_at':now(),'approved_at':None,'edited':False}
@@ -248,7 +264,7 @@ class ExecutionService:
             return {'items':[]}
         suite=self.get_suite(run['suite_id']) if run.get('suite_id') else None
         source=self.snapshots(profile['repo'],profile['source']['revision'])
-        result=checked_payload(provider.triage(source,profile['config'],profile['environment'],suite['files'] if suite else [],failures,self._policy_for(profile)),self.policy.output_bytes)
+        result=checked_payload(provider.triage(source,profile['config'],profile['environment'],suite['files'] if suite else [],failures,self._policy_for(profile)),SUITE_BYTES)
         result['analysed_at']=now()
         with self.engine.begin() as connection:
             row=connection.execute(select(self.runs).where(self.runs.c.id==run_id)).one()
@@ -330,6 +346,28 @@ class ExecutionService:
                 outer(**fields)
         return PROGRESS.set(reporter)
 
+    @contextmanager
+    def _alive_during(self, profile_id, token):
+        """Record every minute that the operation is still running. One silent step (many test files, hundreds of planted
+        mistakes) may last longer than the time after which an operation without a sign of life counts as interrupted."""
+        done = Event()
+
+        def beat():
+            while not done.wait(60):
+                with self.engine.begin() as connection:
+                    row = connection.execute(select(self.profiles).where(self.profiles.c.id == profile_id, self.profiles.c.token == token)).first()
+                    if row is None:
+                        return
+                    connection.execute(update(self.profiles).where(self.profiles.c.id == profile_id, self.profiles.c.token == token)
+                                       .values(payload={**row.payload, "heartbeat_epoch": time()}))
+        thread = Thread(target=beat, name='tracefold-alive', daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            done.set()
+            thread.join()
+
     def _provider_for(self, profile):
         provider = self.provider(profile["provider_id"])
         if provider.version != profile["provider_version"]:
@@ -403,8 +441,9 @@ class ExecutionService:
             if source.public() != profile["source"]:
                 raise ProviderError("Source identity changed. Execution was blocked.")
             policy = self._policy_for(profile)
-            native=(provider.execute_suite(source,profile['config'],profile['environment'],suite,policy) if suite
-                    else provider.execute(source,profile['config'],profile['environment'],policy))
+            with self._alive_during(profile_id, token):
+                native=(provider.execute_suite(source,profile['config'],profile['environment'],suite,policy) if suite
+                        else provider.execute(source,profile['config'],profile['environment'],policy))
             result = reconcile(native, policy)
         except Exception as failure:
             result = {"status": "blocked", "error": str(failure) if isinstance(failure, ProviderError) else "Execution could not complete. Check the runner.",
@@ -435,11 +474,32 @@ class ExecutionService:
             connection.execute(update(self.profiles).where(self.profiles.c.id == profile_id, self.profiles.c.token == token).values(state="ready"))
         return self.get(profile_id)
 
-    def _reusable(self, repo):
-        """Per-module results from earlier drafts and approved sets, newest first, keyed by module and source hash."""
-        reuse = {}
+    @staticmethod
+    def _finished_id(repo, item):
+        return f"{repo}|{item['module']}|{item['sha']}"
+
+    def _keep(self, repo, item):
+        with self.engine.begin() as connection:
+            key, old = self._finished_id(repo, item), (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+            connection.execute(delete(self.finished).where((self.finished.c.id == key) | (self.finished.c.created_at < old)))
+            connection.execute(self.finished.insert().values(id=key, repo=repo, created_at=now(), payload=item))
+
+    def forget(self, repo):
+        """Drop the finished files of an unfinished check when the project itself is deleted."""
+        with self.engine.begin() as connection:
+            connection.execute(delete(self.finished).where(self.finished.c.repo == repo))
+
+    def _reusable(self, repo, depth='quick'):
+        """Per-module results of an interrupted check, earlier drafts and approved sets, newest first, keyed by module and source
+        hash. A Quick result never stands in for a Thorough one."""
+        with self.engine.connect() as connection:
+            found = [row.payload for row in connection.execute(select(self.finished).where(self.finished.c.repo == repo)).all()]
         for suite in sorted(self.list_suites(repo), key=lambda s: s.get('created_at', ''), reverse=True):
-            for item in suite.get('metadata', {}).get('module_results', []) or []:
+            metadata = suite.get('metadata', {})
+            found += [{'depth': metadata.get('depth', 'thorough'), **item} for item in metadata.get('module_results', []) or []]
+        reuse = {}
+        for item in found:
+            if depth != 'thorough' or item.get('depth', 'thorough') == 'thorough':
                 reuse.setdefault(item['module'] + '@' + item['sha'], item)
         return reuse
 
@@ -474,7 +534,7 @@ class ExecutionService:
             "intent": intent,
             "depth": depth if depth in ("quick", "thorough") else "thorough",
             "options": {"test_directory": default_dir}
-        }, reuse=self._reusable(profile["repo"]))
+        }, reuse=self._reusable(profile["repo"], depth))
         # Generated assertions are a draft until an engineer reviews and approves
         # their exact hash. The pipeline never approves its own output.
         return {**self.get(profile_id), "draft_suite_id": suite["id"]}

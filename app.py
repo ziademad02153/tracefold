@@ -411,6 +411,7 @@ app.include_router(create_requirements_router(requirement_store, connected, exec
 
 def delete_local_project(repo):
     requirement_store.remove_project(repo)  # every deleted project, local or GitHub
+    execution_service.forget(repo)
     if repo in LOCAL_PROJECTS:
         LOCAL_PROJECTS.pop(repo, None)
         REPOSITORIES.pop(repo, None)

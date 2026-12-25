@@ -23,7 +23,9 @@ Docker Desktop must use Linux containers. GitHub/registry access supports acquis
 npm start
 ```
 
-The launcher starts/reuses Tracefold API on 127.0.0.1:8001 and Vite on 127.0.0.1:5173, checks readiness and opens the workspace. Ctrl+C stops only processes it started. `npm run dev` starts the frontend alone.
+The launcher starts/reuses the Tracefold API on 127.0.0.1:8001 and the page on 127.0.0.1:3000 (5173 when another program uses 3000), checks readiness and opens the workspace. Ctrl+C stops only processes it started.
+
+Before the first use on a new computer or network, `npm run check` says whether everything is ready: Docker and its images, the ports, the AI server, each model, and one real test written and run for a tiny firmware file. It changes no project. `npm run check -- --quick` skips the AI trial.
 
 After `npm run build`, restart FastAPI to serve the compiled interface at port 8001:
 

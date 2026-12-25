@@ -93,7 +93,6 @@ export function ProjectHome({repo}:{repo:string}){
   const passRate=latestSummary?.total?Math.round((latestSummary.passed/latestSummary.total)*100):(latestRun?.status==='passed'?100:0)
 
   const chosenDepth:'quick'|'thorough'=depth??(targets.length>10?'quick':'thorough')
-  const estimate=targets.length?(chosenDepth==='quick'?`about ${Math.max(1,Math.round(targets.length*1))} minute${targets.length>1?'s':''}`:`about ${targets.length*2}–${targets.length*4} minutes`):''
 
   // Before the first test: say what kind of project was found, and ask firmware projects for their system file.
   async function start(){
@@ -231,8 +230,8 @@ export function ProjectHome({repo}:{repo:string}){
       <div className="action-group" style={{display:'flex',flexWrap:'wrap',gap:'10px',alignItems:'center'}}>
         <fieldset className="depth-choice" disabled={!!actionBusy||!!job}>
           <legend className="depth-legend">How deep should Tracefold check?</legend>
-          <label className={chosenDepth==='quick'?'selected':''}><input type="radio" name="depth" checked={chosenDepth==='quick'} onChange={()=>setDepth('quick')}/><strong>Quick</strong><span>~1 min per file · good for a first look</span></label>
-          <label className={chosenDepth==='thorough'?'selected':''}><input type="radio" name="depth" checked={chosenDepth==='thorough'} onChange={()=>setDepth('thorough')}/><strong>Thorough</strong><span>~2–4 min per file · also tests the parts a quick check misses</span></label>
+          <label className={chosenDepth==='quick'?'selected':''}><input type="radio" name="depth" checked={chosenDepth==='quick'} onChange={()=>setDepth('quick')}/><strong>Quick</strong><span>the main behaviours · good for a first look</span></label>
+          <label className={chosenDepth==='thorough'?'selected':''}><input type="radio" name="depth" checked={chosenDepth==='thorough'} onChange={()=>setDepth('thorough')}/><strong>Thorough</strong><span>{profile&&!firmware?'also tests the parts a quick check misses · takes longer':'as many useful tests as it can find · takes as long as it needs'}</span></label>
         </fieldset>
         <div className="test-types" aria-label="Types of testing included">
           <span className="test-types-title">Included:</span>
@@ -252,7 +251,7 @@ export function ProjectHome({repo}:{repo:string}){
         </button>
         {latestRun?.suite_id&&<button className="button secondary" disabled={!!actionBusy} onClick={handleExportLocal}>Save tests into my project</button>}
         {latestRun?.suite_id&&!repo.startsWith('local/')&&<button className="button secondary" disabled={!!actionBusy} onClick={handlePushGitHub}>Open a GitHub pull request</button>}
-        {estimate&&!job&&<p className="field-help estimate-note">{targets.length} file{targets.length>1?'s':''} · {estimate} the first time; unchanged files are reused next time.</p>}
+        {targets.length>0&&!job&&<p className="field-help estimate-note">{targets.length} file{targets.length>1?'s':''} to test. A file already tested at this depth keeps its tests, unless the file or an accepted rule changed.</p>}
       </div>
       {found&&<div className="notice" role="region" aria-label="What was found" style={{marginTop:'16px'}}>
         <h3>Found: {found.provider_id==='c-host'?'embedded firmware (C/C++)':'a Python project'}</h3>

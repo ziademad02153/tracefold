@@ -7,7 +7,7 @@ import path from 'node:path'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const backendUrl = 'http://127.0.0.1:8001'
-const frontendUrl = 'http://127.0.0.1:3000'
+let frontendUrl
 let backend
 let frontend
 let stopping = false
@@ -42,6 +42,17 @@ function occupied(port) {
   })
 }
 
+/** Whether the page already served on this port is Tracefold. */
+async function isTracefoldPage(url) {
+  try {
+    const response = await fetch(url + '/@vite/client', { signal: AbortSignal.timeout(2000) })
+    const html = await (await fetch(url, { signal: AbortSignal.timeout(2000) })).text()
+    return response.ok && html.includes('<title>Tracefold</title>')
+  } catch {
+    return false
+  }
+}
+
 async function isBackendReady() {
   try {
     const response = await fetch(backendUrl + '/openapi.json', { signal: AbortSignal.timeout(1500) })
@@ -53,12 +64,22 @@ async function isBackendReady() {
   }
 }
 
+const python = path.join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
+if (process.argv.includes('--check')) {
+  if (!existsSync(python)) {
+    console.error('PROBLEM Tracefold is not installed completely: missing .venv. Follow the Python setup in docs/development.md first.')
+    process.exit(1)
+  }
+  // PowerShell drops the "--" of `npm run check -- --quick`, and npm then passes the option on as a setting.
+  const quick = process.argv.includes('--quick') || process.env.npm_config_quick === 'true'
+  process.exit(spawnSync(python, ['scripts/check_ready.py', ...(quick ? ['--quick'] : [])], { cwd: root, stdio: 'inherit' }).status ?? 1)
+}
+
 try {
   if (await occupied(8001)) {
     if (!await isBackendReady()) throw new Error('Port 8001 is used by another service. Stop it and run npm start again.')
     console.log('Using the existing Tracefold backend on port 8001.')
   } else {
-    const python = path.join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
     if (!existsSync(python)) throw new Error('Missing .venv. Follow the Python setup in README.md first.')
     backend = spawn(python, ['-m', 'uvicorn', 'app:app', '--host', '127.0.0.1', '--port', '8001'], {
       cwd: root, stdio: 'inherit', windowsHide: true,
@@ -78,18 +99,22 @@ try {
     if (!ready) throw new Error('Backend did not become ready. Check the Python output above.')
   }
 
-  if (await occupied(3000)) {
-    const response = await fetch(frontendUrl + '/@vite/client', { signal: AbortSignal.timeout(2000) })
-    const html = await (await fetch(frontendUrl, { signal: AbortSignal.timeout(2000) })).text()
-    if (!response.ok || !html.includes('<title>Tracefold</title>')) {
-      throw new Error('Port 3000 is used by another service. Stop it and run npm start again.')
+  // Another program often sits on 3000 (many web projects use it), so the page then moves to 5173.
+  for (const port of [3000, 5173]) {
+    const url = 'http://127.0.0.1:' + port
+    if (!await occupied(port)) {
+      const { createServer } = await import('vite')
+      frontend = await createServer({ root, configFile: path.join(root, 'vite.config.ts'), server: { port } })
+      await frontend.listen()
+    } else if (await isTracefoldPage(url)) {
+      console.log('Using the existing Tracefold page on port ' + port + '.')
+    } else {
+      continue
     }
-    console.log('Using the existing Tracefold frontend on port 3000.')
-  } else {
-    const { createServer } = await import('vite')
-    frontend = await createServer({ root, configFile: path.join(root, 'vite.config.ts') })
-    await frontend.listen()
+    frontendUrl = url
+    break
   }
+  if (!frontendUrl) throw new Error('Ports 3000 and 5173 are both used by other programs. Close one of them and run npm start again.')
 
   console.log('\nTracefold is ready: ' + frontendUrl + '/#projects')
   console.log('Press Ctrl+C to stop services started by this command.')

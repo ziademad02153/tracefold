@@ -105,6 +105,7 @@ def source_notes(snapshot, config):
 
 
 # Files are built in parallel inside the container: half the computer's cores, between 2 and 6.
+MISTAKES_PER_FILE = 200  # planted mistakes tried per firmware file in a Thorough check, spread over the whole file
 WORKERS = max(2, min(6, (os.cpu_count() or 4) // 2))
 DEFINE = re.compile(r'[A-Za-z_]\w*(=[^\s"\'`$;|&<>]{0,150})?')
 
@@ -943,12 +944,13 @@ class CHostProvider:
     def execute_suite(self, snapshot, config, environment, suite, policy):
         self._check_environment(snapshot, config, environment)
         self.validate_suite_target(config, suite)
-        verified = self.validate_suite(snapshot, config, {'files': suite['files'], 'metadata': suite['metadata']}, suite['id'])
+        from .cpp_generation import validate_proposal
+        verified = validate_proposal(snapshot, config, {'files': suite['files'], 'metadata': suite['metadata']}, suite['id'], approved=True)
         if verified['files'] != suite['files']:
             raise ProviderError('Approved file identity changed; execution was blocked.')
         existing = self._existing(snapshot, config, environment, policy)
         report('run', 'Building and running the approved tests…')
-        output = self._run(snapshot, self._job(config, environment, 'run', units=self._units(suite['files'])), seconds=max(600, policy.run_seconds))
+        output = self._run(snapshot, self._job(config, environment, 'run', units=self._units(suite['files'])), seconds=max(600, policy.run_seconds, 10 * len(suite['files'])))
         tests, collected, errors, coverage, findings = self._results(output, 'generated')
         try:
             analysis = self._run(snapshot, self._job(config, environment, 'analyze', units=[{'module': u['module']} for u in self._units(suite['files'])]), seconds=180)
@@ -997,19 +999,30 @@ class CHostProvider:
         self._check_environment(snapshot, config, environment)
         return generate(snapshot, config, environment, request, key, policy,
                         trial=lambda files, select=None: self._trial(snapshot, config, environment, files, key, policy, select=select),
-                        tracer=lambda files, failing: self._trace(snapshot, config, environment, files, failing))
+                        tracer=lambda files, failing: self._trace(snapshot, config, environment, files, failing),
+                        probe=lambda files, module, state: self._gaps(snapshot, config, environment, files, module, key, policy, state))
 
     def review_suite(self, snapshot, config, environment, suite, rejected, corrections, policy):
         from .cpp_generation import review
         return review(snapshot, config, environment, suite, rejected, corrections, policy,
                       trial=lambda files, select=None: self._trial(snapshot, config, environment, files, suite['id'], policy, select=select),
-                      tracer=lambda files, failing: self._trace(snapshot, config, environment, files, failing))
+                      tracer=lambda files, failing: self._trace(snapshot, config, environment, files, failing),
+                      probe=lambda files, module, state: self._gaps(snapshot, config, environment, files, module, suite['id'], policy, state))
+
+    def edited_metadata(self, suite, files):
+        """After an edit by hand nothing is run, so the page says which numbers are from before the edit."""
+        from .cpp_completion import refresh
+        before = {f['path']: f['content'].rstrip() for f in suite['files']}
+        after = {f.get('path'): str(f.get('content', '')).rstrip() for f in files if isinstance(f, dict)}
+        touched = {self.module_of(before.get(p) or after[p]) for p in {*before, *after} if before.get(p) != after.get(p)}
+        return refresh(suite['metadata'], [{'path': p, 'content': c} for p, c in after.items()], touched, {}, None, 'Its test was removed by hand.')
 
     def strengthen_suite(self, snapshot, config, environment, suite, strength, policy, key):
         from .cpp_generation import strengthen
         return strengthen(snapshot, config, environment, suite, strength, policy, key,
                           trial=lambda files, select=None: self._trial(snapshot, config, environment, files, suite['id'], policy, select=select),
-                          tracer=lambda files, failing: self._trace(snapshot, config, environment, files, failing))
+                          tracer=lambda files, failing: self._trace(snapshot, config, environment, files, failing),
+                          probe=lambda files, module, state: self._gaps(snapshot, config, environment, files, module, suite['id'], policy, state))
 
     def validate_suite(self, snapshot, config, proposal, key):
         from .cpp_generation import validate_proposal
@@ -1050,9 +1063,37 @@ class CHostProvider:
             keep_system_rules([i for i in result['items'] if any(x['test'] == i.get('test') and x['path'] == f['path'] for x in items)], f['content'])
         return result
 
+    def _plant(self, snapshot, config, environment, units, passing, plan, policy):
+        """Build and run the tests once per planted mistake; returns the positions in plan that a test caught."""
+        from .cpp_mutation import apply
+        mutant_list = [{'id': str(i), 'path': path, 'content': apply(source, m)} for i, (path, source, m) in enumerate(plan)]
+        job = self._job(config, environment, 'mutate', units=units, mutants=mutant_list, passing={unit['module']: sorted(passing) for unit in units})
+        output = self._run(snapshot, job, seconds=max(900, policy.run_seconds, 15 * len(plan)), limit=8_000_000)
+        return {int(m['id']) for m in output.get('mutants', []) if m['caught']}
+
+    def _gaps(self, snapshot, config, environment, files, module, key, policy, state):
+        """What the tests of one firmware file leave open: lines never run, and planted mistakes on the other lines that no test
+        notices. state remembers the mistakes already caught, so later rounds only try the rest; plant=False leaves them out."""
+        from .cpp_mutation import mutants
+        base = self._trial(snapshot, config, environment, files, key, policy)
+        coverage = (base.get('coverage') or {}).get('files', {}).get(module)
+        if not coverage:
+            raise ProviderError((base.get('collection_error') or 'No line coverage was recorded.')[:300])
+        source = read(snapshot.path / config['component_root'] / module)
+        executed, caught = set(coverage['lines_executed']), state.setdefault('caught', set())
+        passing = {name for name, result in base['results'].items() if result['status'] == 'passed'}
+        if not passing or not state.get('plant', True):
+            return {'lines': coverage['lines_missing'], 'changes': None, 'note': '' if passing else 'no test passes on this code, so small planted mistakes were not tried'}
+        found = [{**m, 'id': f"{m['line']}:{m['col']}:{m['new']}", 'change': m['what']} for m in mutants(source, set(range(1, len(source.splitlines()) + 1)), MISTAKES_PER_FILE)]
+        plan = [m for m in found if m['line'] in executed and m['id'] not in caught]
+        if plan:
+            hit = self._plant(snapshot, config, environment, self._units(files), passing, [(module, source, m) for m in plan], policy)
+            caught |= {plan[i]['id'] for i in hit}
+        return {'lines': coverage['lines_missing'], 'changes': [m for m in plan if m['id'] not in caught]}
+
     def measure_strength(self, snapshot, config, environment, suite, policy):
         """Plant one small bug at a time in executed firmware lines and count how many the tests catch."""
-        from .cpp_mutation import apply, mutants, plain
+        from .cpp_mutation import mutants, plain
         self._check_environment(snapshot, config, environment)
         report('strength', 'Running the tests on your unchanged code…')
         base = self._trial(snapshot, config, environment, suite['files'], suite['id'], policy)
@@ -1076,17 +1117,11 @@ class CHostProvider:
             raise ProviderError('The tests do not run any of the firmware code they target, so nothing could be measured.')
         survivors = [{'path': p, 'line': m['line'], 'code': m['code'], 'change': m['what'] + ' (no test runs this line)', 'explanation': plain(m, p), 'unreached': True}
                      for p, m in unreached]
-        names = {}
-        for unit in units:
-            names[unit['module']] = sorted({n for n in passing})
-        mutant_list = [{'id': str(i), 'path': path, 'content': apply(source, m)} for i, (path, source, m) in enumerate(plan)]
         report('strength', f'Planting {len(plan)} small bugs, one at a time, to see if the tests notice…', 0, len(plan))
-        job = self._job(config, environment, 'mutate', units=units, mutants=mutant_list, passing=names)
-        output = self._run(snapshot, job, seconds=max(900, policy.run_seconds), limit=8_000_000)
-        caught_ids = {m['id'] for m in output.get('mutants', []) if m['caught']}
+        caught_ids = self._plant(snapshot, config, environment, units, passing, plan, policy)
         caught = 0
         for index, (path, source, mutant) in enumerate(plan):
-            if str(index) in caught_ids:
+            if index in caught_ids:
                 caught += 1
             else:
                 survivors.append({'path': path, 'line': mutant['line'], 'code': mutant['code'], 'change': mutant['what'], 'explanation': plain(mutant, path)})

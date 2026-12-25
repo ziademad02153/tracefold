@@ -11,7 +11,7 @@ function moduleOf(file:string){
   const base=file.split('/').at(-1)||file
   const m=base.match(/^test_tracefold_(.+?)_[0-9a-f]{6}(?:_paths|_extra_[0-9a-f]{6})?\.py$/)
   if(m)return m[1].replace(/^src_/,'')
-  const c=base.match(/^test_(.+?)_[0-9a-f]{6}(?:_\w+)?\.(?:c|cc|cpp)$/)
+  const c=base.match(/^test_(.+?)(?:_(?:edges|paths|extra|more\d+|rules\d+))?_[0-9a-f]{6}(?:_\w+)?\.(?:c|cc|cpp)$/)
   return c?c[1].replace(/^src_/,''):base
 }
 
@@ -75,7 +75,7 @@ export function BehaviourReview({suite,locked,onApply,onPending}:{suite:Reposito
           </fieldset>
           {d.kind==='correct'&&<textarea aria-label={'Correct behaviour for '+row.name} rows={2} maxLength={2000} style={{width:'100%',marginTop:'6px'}} placeholder="Describe the correct behaviour, e.g. “When the door opens, the heater must switch off.”" value={d.text} onChange={e=>set(row.id,{text:e.target.value})}/>}
         </li>}
-      const byFile=(list:typeof rows)=>Object.entries(list.reduce((acc,r)=>{(acc[r.file]??=[]).push(r);return acc},{} as Record<string,typeof rows>))
+      const byModule=(list:typeof rows)=>Object.entries(list.reduce((acc,r)=>{(acc[moduleOf(r.file)]??=[]).push(r);return acc},{} as Record<string,typeof rows>))
       return <>
         <div className="review-guide notice">
           <strong>{failing.length?`Look at the ${failing.length} behaviour${failing.length>1?'s that do':' that does'} not work today.`:'Everything Tracefold wrote already works with your code.'}</strong>
@@ -93,8 +93,8 @@ export function BehaviourReview({suite,locked,onApply,onPending}:{suite:Reposito
         </>}
         <details className="surface review-passing" open={!failing.length}>
           <summary><strong>Already works · {passing.length+rows.filter(r=>!r.preview).length}</strong> <span className="muted">usually fine to accept as is</span></summary>
-          {byFile(rows.filter(r=>r.preview?.status!=='failed'&&r.preview?.status!=='error')).map(([file,list])=><div key={file}>
-            {suite.files.length>1&&<p className="eyebrow" style={{marginTop:'14px'}}>Tests for {moduleOf(file)}</p>}
+          {byModule(rows.filter(r=>r.preview?.status!=='failed'&&r.preview?.status!=='error')).map(([module,list])=><div key={module}>
+            {suite.files.length>1&&<p className="eyebrow" style={{marginTop:'14px'}}>Tests for {module}</p>}
             <ol className="behaviour-list" style={{listStyle:'none',padding:0,margin:'6px 0'}}>{list.map(renderRow)}</ol>
           </div>)}
         </details>

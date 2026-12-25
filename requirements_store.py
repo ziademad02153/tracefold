@@ -258,9 +258,31 @@ TEST_START = re.compile(r'^\s*(?:async\s+)?def\s+(test_\w+)\s*\(|^\s*void\s+(tes
 COMMENT = re.compile(r'^\s*(#|//|/\*|\*|@|"""|\'\'\')')
 
 
+NOT_DONE = re.compile(r'\bnot (?:be )?(?:implemented|tested|testable|applicable)\b|\bnot possible to test\b|\bno test\b|\bcannot be tested\b', re.I)
+QUOTED = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//.*|/\*.*?\*/')
+
+
+def _last_line(lines, start):
+    """The line on which the test that begins at start ends: by indentation in Python, by braces in C and C++."""
+    if lines[start].lstrip().startswith(('def ', 'async ')):
+        margin = len(lines[start]) - len(lines[start].lstrip())
+        for number in range(start + 1, len(lines)):
+            text = lines[number]
+            if text.strip() and len(text) - len(text.lstrip()) <= margin and text.strip()[0] != ')':
+                return number - 1
+        return len(lines) - 1
+    depth, opened = 0, False
+    for number in range(start, len(lines)):
+        code = QUOTED.sub('', lines[number])
+        opened, depth = opened or '{' in code, depth + code.count('{') - code.count('}')
+        if opened and depth <= 0:
+            return number
+    return len(lines) - 1
+
+
 def linked_tests(content, identifiers):
     """{identifier: [test names]} for test functions that mention a rule identifier in their body or in the comments
-    directly above them. GoogleTest names are Suite.Name, as Tracefold reports them."""
+    directly above them. A note that a rule is not tested links nothing. GoogleTest names are Suite.Name, as Tracefold reports them."""
     lines = content.splitlines()
     starts = []
     for number, line in enumerate(lines):
@@ -274,15 +296,18 @@ def linked_tests(content, identifiers):
     pattern = re.compile(r'(?<![\w-])(' + '|'.join(re.escape(i) for i in sorted(wanted, key=len, reverse=True)) + r')(?![\w-])', re.I) if wanted else None
     if pattern is None:
         return found
+    ends = {}
     for number, line in enumerate(lines):
-        for match in pattern.finditer(line):
+        for match in pattern.finditer(line) if not NOT_DONE.search(line) else ():
             owner = None
             following = next((s for s in starts if s[0] >= number), None)
             if following and all(COMMENT.match(l) or not l.strip() for l in lines[number + 1:following[0]]) and (COMMENT.match(line) or following[0] == number):
                 owner = following[1]
             else:
                 before = [s for s in starts if s[0] <= number]
-                owner = before[-1][1] if before else None
+                if before and before[-1][0] not in ends:
+                    ends[before[-1][0]] = _last_line(lines, before[-1][0])
+                owner = before[-1][1] if before and number <= ends[before[-1][0]] else None
             if owner:
                 names = found.setdefault(wanted[match.group(1).upper()], [])
                 if owner not in names:
@@ -435,7 +460,7 @@ class RequirementStore:
         """Every accepted rule with the approved tests that name it and their latest result."""
         accepted = [(document, rule) for document in self.list(repo) for rule in document['rules'] if rule['status'] == 'accepted']
         identifiers = [rule['id'] for _, rule in accepted]
-        links = {i: [] for i in identifiers}
+        links, why = {i: [] for i in identifiers}, {}  # why a rule has no test, as the newest approved check found
         if identifiers:
             latest = {}
             for profile in service.list(repo):
@@ -447,6 +472,7 @@ class RequirementStore:
             for suite in service.list_suites(repo):
                 if suite['state'] != 'approved':
                     continue
+                why.update({r['id']: r['reason'] for r in (suite.get('metadata', {}).get('untested') or {}).get('rules', [])})
                 described = {s.get('name'): s.get('description', '') for s in suite.get('metadata', {}).get('scenarios', []) if isinstance(s, dict)}
                 for f in suite.get('files', []):
                     named = linked_tests(f['content'], identifiers)
@@ -469,7 +495,8 @@ class RequirementStore:
             statuses = {t['status'] for t in tests}
             state = 'no test' if not tests else 'failing' if statuses & {'failed', 'error'} else 'not run' if statuses <= {'not run', 'skipped', 'not_run'} \
                 else 'passing' if statuses <= {'passed'} else 'partly run'
-            rows.append({'id': rule['id'], 'text': rule['text'], 'document': document['name'], 'location': rule['location'], 'tests': tests, 'state': state})
+            rows.append({'id': rule['id'], 'text': rule['text'], 'document': document['name'], 'location': rule['location'], 'tests': tests, 'state': state,
+                         'why': why.get(rule['id'], '') if state == 'no test' else ''})
         counts = {state: sum(r['state'] == state for r in rows) for state in ('passing', 'failing', 'partly run', 'not run', 'no test')}
         return {'repo': repo, 'rules': rows, 'counts': counts, 'accepted': len(rows),
                 'linking': 'A test counts for a rule when it names the rule identifier in its code, the comments above it, or its scenario description.'}

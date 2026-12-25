@@ -1,7 +1,7 @@
 import {useEffect,useState} from 'react'
 import {api} from './api'
 
-type Row={id:string;text:string;state:string;tests:{test:string;status:string;detail?:string}[]}
+type Row={id:string;text:string;state:string;why?:string;tests:{test:string;status:string;detail?:string}[]}
 const STATE:Record<string,string>={passing:'Holds',failing:'Broken','partly run':'Partly checked','not run':'Not run yet','no test':'No test yet'}
 
 /** The latest run told rule by rule: what the system file expects and what the device did. */
@@ -16,6 +16,6 @@ export function RuleResults({repo}:{repo:string}){
     <p>{order.map(s=>[s,rows.filter(r=>r.state===s).length] as const).filter(([,n])=>n).map(([s,n])=>n+' '+STATE[s].toLowerCase()).join(' · ')}</p>
     <table className="clean-table"><thead><tr><th scope="col">Rule</th><th scope="col">Expected (system file)</th><th scope="col">Actual (this code)</th><th scope="col">Result</th></tr></thead><tbody>
       {rows.slice(0,200).map(r=>{const bad=r.tests.find(t=>t.detail);return <tr key={r.id}><td><b>{r.id}</b></td><td dir="auto">{r.text}</td>
-        <td dir="auto">{bad?.detail?.slice(0,240)||(r.state==='passing'?'As expected':'—')}</td><td><span className={'status-badge trace-'+r.state.replace(' ','-')}>{STATE[r.state]||r.state}</span></td></tr>})}
+        <td dir="auto">{bad?.detail?.slice(0,240)||(r.state==='passing'?'As expected':r.why||'—')}</td><td><span className={'status-badge trace-'+r.state.replace(' ','-')}>{STATE[r.state]||r.state}</span></td></tr>})}
     </tbody></table>{rows.length>200&&<p>The first 200 rules are shown. <a href={link}>See all</a></p>}</section>
 }

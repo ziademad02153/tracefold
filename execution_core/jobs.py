@@ -19,6 +19,11 @@ ACTIVE = ('queued', 'running')
 log = logging.getLogger('tracefold.jobs')
 
 
+def kept(kind):
+    """What is left of an operation that did not end. Only a project check stores each file as it is finished."""
+    return 'Files that were already finished are kept and will be reused next time.' if kind == 'pipeline' else 'Results saved before this run are unchanged.'
+
+
 def now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -37,7 +42,7 @@ class JobManager:
             for row in connection.execute(select(self.jobs).where(self.jobs.c.state.in_(ACTIVE))).all():
                 connection.execute(update(self.jobs).where(self.jobs.c.id == row.id).values(
                     state='interrupted', payload={**row.payload, 'finished_at': now(),
-                                                  'error': 'Tracefold restarted before this job finished. Start it again; earlier saved results are unchanged.'}))
+                                                  'error': 'Tracefold restarted before this job finished. Start it again. ' + kept(row.kind)}))
 
     def submit(self, kind, subject, repo, work, label):
         """Start work once per (kind, subject); a duplicate request returns the running job."""
@@ -76,7 +81,7 @@ class JobManager:
             result = work()
             self._update(job_id, 'succeeded', finished_at=now(), result=result, progress={'stage': 'done', 'message': 'Finished.'})
         except Cancelled:
-            self._update(job_id, 'cancelled', finished_at=now(), error='Stopped at your request. Results saved before this run are unchanged.')
+            self._update(job_id, 'cancelled', finished_at=now(), error='Stopped at your request. ' + kept(self.get(job_id)['kind']))
         except ProviderError as failure:
             self._update(job_id, 'failed', finished_at=now(), error=str(failure))
         except Exception:  # never leave a job running; details go to the server log only

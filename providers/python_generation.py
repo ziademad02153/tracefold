@@ -201,6 +201,11 @@ def _source_entry(module,full):
     return entry
 
 
+def saved_differently(target,code):
+    """The project has another file at this path. The same test, saved into the project earlier, is no conflict."""
+    return target.exists() and (not target.is_file() or target.read_text(encoding='utf-8',errors='replace').rstrip()!=str(code).rstrip())
+
+
 def validate_proposal(snapshot,config,proposal,key):
     from .python_repository import relative
     metadata=proposal.get('metadata',{})
@@ -226,9 +231,9 @@ def validate_proposal(snapshot,config,proposal,key):
         file_path=f.get('path','')
         if not file_path:
             raise ProviderError('Each test file must specify a valid path.')
-        if (root/file_path).exists():
-            raise ProviderError(f'The generated test path {file_path} already exists in this source revision; no file was overwritten.')
         code=f.get('content','')
+        if saved_differently(root/file_path,code):
+            raise ProviderError(f'The generated test path {file_path} already exists in this source revision with other content; no file was overwritten.')
         if not isinstance(code,str) or len(code)>250000:
             raise ProviderError(f'Generated code for {file_path} exceeds the supported test-file limit.')
         try:
@@ -524,7 +529,7 @@ def generate(snapshot,config,environment,request,key,policy,trial=None,tracer=No
         source=next((m['source'] for m in modules.values() if m['id']==mod_id),'')
         sha=hashlib.sha256(source.encode()).hexdigest()
         earlier=reuse.get(mod_id+'@'+sha)
-        if earlier and earlier.get('files') and not any((root/f['path']).exists() for f in earlier['files']):
+        if earlier and earlier.get('files') and not any(saved_differently(root/f['path'],f['content']) for f in earlier['files']):
             # This file has not changed since its tests were last written: reuse them instead of asking the AI again.
             report('generate',f'{mod_id} has not changed; reusing its tests ({index+1} of {len(selection)})…',index,len(selection))
             files+=earlier['files'];scenarios+=earlier.get('scenarios',[]);checks+=earlier.get('checks',[])
@@ -546,7 +551,8 @@ def generate(snapshot,config,environment,request,key,policy,trial=None,tracer=No
             continue
         files.extend(shard_files);scenarios.extend(file_scenarios);selected.extend(context.get('selected',[]))
         checks.extend(shard_records)
-        module_results.append({'module':mod_id,'sha':sha,'files':shard_files,'scenarios':file_scenarios,'checks':shard_records,'selected':context.get('selected',[])})
+        module_results.append({'module':mod_id,'sha':sha,'depth':'quick' if quick else 'thorough','files':shard_files,'scenarios':file_scenarios,'checks':shard_records,'selected':context.get('selected',[])})
+        request.get('checkpoint',lambda item:None)(module_results[-1])
     if not files:
         raise ProviderError('No module produced a valid test file. '+'; '.join(f"{item['module']}: {item['reason'][:160]}" for item in skipped))
     suite_result={}

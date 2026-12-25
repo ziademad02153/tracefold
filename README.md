@@ -50,7 +50,7 @@ Behind step 2, every draft goes through a quality pipeline. You only review test
   <img src="docs/images/quality-pipeline.svg" width="100%" alt="Read code, write tests, trial run, self-repair, judge failures, protection score" />
 </p>
 
-There are two depths. **Quick** takes about 1 minute per file and is good for a first look. **Thorough** takes 2 to 4 minutes per file and adds tests for code the first round did not reach. Files that have not changed reuse their earlier tests, so a second run takes seconds. Long jobs run in the background with progress, an estimated finish time, a Stop button and a notification when done.
+There are two depths. **Quick** covers the main behaviours and is good for a first look. **Thorough** also tests the code the first round did not reach. For firmware it goes on until it finds nothing new: lines no test runs, small planted mistakes no test notices, and rules of the system file without a test. It takes as long as it needs, keeps every finished file if it is stopped, and lists **what is still not tested**. Files that have not changed reuse their earlier tests. Long jobs run in the background with progress, an estimated finish time, a Stop button and a notification when done.
 
 ## Screenshots
 

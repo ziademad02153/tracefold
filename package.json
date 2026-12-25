@@ -5,6 +5,7 @@
   "scripts": {
     "start": "node scripts/start.mjs",
     "dev": "node scripts/start.mjs",
+    "check": "node scripts/start.mjs --check",
     "build": "tsc --noEmit && vite build",
     "test:ui": "node tests/ui/run.mjs"
   },

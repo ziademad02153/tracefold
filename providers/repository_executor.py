@@ -96,7 +96,7 @@ if __name__ == '__main__':
             if path.is_absolute() or any(part in ('','.','..') or '\\' in part or ':' in part for part in path.parts):
                 raise ValueError('Invalid generated file path.')
             target=component.joinpath(*path.parts)
-            if target.exists():
+            if target.exists() and target.read_text(encoding='utf-8',errors='replace').rstrip()!=file['content'].rstrip():
                 raise ValueError('Generated overlay would overwrite a repository file.')
             target.parent.mkdir(parents=True,exist_ok=True)
             target.write_text(file['content'],encoding='utf-8')

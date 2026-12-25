@@ -4,9 +4,11 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from time import sleep
 from unittest.mock import patch
 
 from execution_core.contracts import ProviderError,Snapshot,Policy
+from execution_core import service
 from execution_core.service import ExecutionService
 from tests.test_execution_core import ContractProvider
 from providers.python_generation import context_for,validate_proposal,generate
@@ -46,6 +48,48 @@ class SuiteCoreTests(unittest.TestCase):
 
     def draft(self):
         return self.service.generate_suite(self.profile['id'],self.profile['profile_hash'],{'selection':['screen'],'intent':'Expected total is 80'})
+
+    def test_finished_files_survive_a_stop_and_quick_never_replaces_thorough(self):
+        def item(depth, name):
+            return {'module': 'heat.c', 'sha': 's1', 'depth': depth, 'files': [{'path': name, 'content': ''}]}
+
+        def stopped(snapshot, config, environment, request, key, policy):
+            request['checkpoint'](item('quick', 'old'))
+            request['checkpoint'](item('thorough', 'new'))  # one entry per file: the newest wins
+            raise ProviderError('Stopped.')
+
+        self.provider.generate_suite, original = stopped, self.provider.generate_suite
+        with self.assertRaises(ProviderError):
+            self.draft()
+        self.assertEqual({k: v['files'][0]['path'] for k, v in self.service._reusable('owner/repo', 'thorough').items()}, {'heat.c@s1': 'new'})
+        self.assertEqual(self.service._reusable('owner/other'), {})
+        self.provider.generate_suite = lambda *a: {**original(*a), 'metadata': {'title': 't', 'depth': 'quick', 'module_results': [{k: v for k, v in item('', 'draft').items() if k != 'depth'}]}}
+        self.draft()  # a saved draft takes over from the unfinished check
+        self.assertEqual(self.service._reusable('owner/repo', 'quick')['heat.c@s1']['files'][0]['path'], 'draft')
+        self.assertEqual(self.service._reusable('owner/repo', 'thorough'), {})
+        self.service._keep('owner/repo', item('thorough', 'new')); self.service.forget('owner/repo')
+        self.assertEqual(self.service._reusable('owner/repo', 'thorough'), {})
+
+    def test_a_draft_of_one_file_leaves_the_other_finished_files_alone(self):
+        for name in ('a.c', 'b.c'):
+            self.service._keep('owner/repo', {'module': name, 'sha': 's1', 'depth': 'thorough', 'files': []})
+        original = self.provider.generate_suite
+        self.provider.generate_suite = lambda *a: {**original(*a), 'metadata': {'title': 't', 'depth': 'quick', 'module_results': [{'module': 'b.c', 'sha': 's1', 'files': []}]}}
+        self.draft()
+        self.assertEqual(set(self.service._reusable('owner/repo', 'thorough')), {'a.c@s1'})
+
+    def test_a_long_silent_step_keeps_showing_that_it_is_alive(self):
+        class Quick(service.Event):
+            def wait(self, timeout=None):
+                return super().wait(0.01)
+
+        profile, token = self.service._claim(self.profile['id'], self.profile['profile_hash'], 'running')
+        with patch.object(service, 'Event', Quick), self.service._alive_during(profile['id'], token):
+            for _ in range(300):
+                if 'heartbeat_epoch' in self.service.get(profile['id']):
+                    break
+                sleep(0.01)
+        self.assertIn('heartbeat_epoch', self.service.get(profile['id']))
 
     def test_auto_pipeline_drafts_suite_and_never_self_approves(self):
         self.provider.failing = False
@@ -261,6 +305,19 @@ class RestartRecoveryTests(unittest.TestCase):
 
 
 class ReuseUnchangedModuleTests(unittest.TestCase):
+    def test_tests_saved_into_the_project_can_run_again(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'vals.py').write_text('def email(x): return x\n')
+            code = 'from vals import email\ndef test_a(): assert email("a@b")\n'
+            (root / 'test_tracefold_k.py').write_text(code, newline='\r\n')
+            proposal = {'files': [{'path': 'test_tracefold_k.py', 'content': code}], 'metadata': {'context': {'selected': [{'module': 'vals', 'public_symbols': ['email']}]}}}
+            snapshot, config = Snapshot('local/x', 'a' * 40, root, 'hash', 1), {'component_root': '.'}
+            self.assertEqual(len(validate_proposal(snapshot, config, proposal, 'k')['files']), 1)
+            (root / 'test_tracefold_k.py').write_text('def test_mine(): assert 1\n')
+            with self.assertRaisesRegex(ProviderError, 'with other content'):
+                validate_proposal(snapshot, config, proposal, 'k')
+
     def test_unchanged_module_reuses_earlier_tests_without_model_calls(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary);(root/'src/app').mkdir(parents=True);(root/'tests').mkdir()

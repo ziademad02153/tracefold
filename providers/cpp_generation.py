@@ -5,6 +5,7 @@ or wait forever for hardware are repaired by the model with the exact compiler o
 Tests that run but disagree with the code are explained by a separate judge model. C modules get Unity tests,
 C++ modules get GoogleTest tests; every hardware call is an automatic fake the test controls.
 """
+import copy
 import hashlib
 import json
 import re
@@ -56,6 +57,12 @@ class Plan(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     scenarios: list[Case] = Field(min_length=1)
     test_code: str = Field(min_length=20, max_length=150000)
+
+
+class MorePlan(Plan):
+    """An answer to a request for additional tests; empty when nothing can be added."""
+    scenarios: list[Case]
+    test_code: str = Field(max_length=150000)
 
 
 class Header(BaseModel):
@@ -272,9 +279,28 @@ def test_spans(code):
     return spans
 
 
+def names_in(files):
+    return [n for f in files for n in test_names(f['content'])]
+
+
+COMMENT_ABOVE = re.compile(r'^(?:[ \t]*(?:/\*(?:(?!\*/).)*\*/[ \t]*|//[^\n]*)\n(?:[ \t]*\n)*)+\Z', re.S | re.M)
+
+
+def _lead(code, start):
+    """Where a test begins together with the comments above it, which may name the rule it checks (linked_tests reads them the
+    same way, also across an empty line). The line that names the firmware file always stays."""
+    above = COMMENT_ABOVE.search(code, 0, start)
+    if not above:
+        return start
+    marker = above.group().rfind('tracefold-module:')
+    return above.start() if marker < 0 else above.start() + above.group().index('\n', marker) + 1
+
+
 def remove_tests(code, names):
+    """Remove tests with their comments: a rule named above a removed test must not end up above the next one."""
     for name, start, end, _, _ in sorted(test_spans(code), key=lambda s: -s[1]):
         if name in names:
+            start = _lead(code, start)
             tail = end + 1 if code[end:end + 1] == '\n' else end
             code = code[:start] + code[tail:]
     return code
@@ -291,7 +317,7 @@ def splice_tests(code, source, names):
 
 def restore_tests(code, source, names):
     """Append the named tests from source to code (used when a model answer dropped tests it was not asked to change)."""
-    taken = [source[s:e] for n, s, e, _, _ in test_spans(source) if n in names]
+    taken = [source[_lead(source, s):e] for n, s, e, _, _ in test_spans(source) if n in names]
     return code.rstrip('\n') + '\n\n' + '\n\n'.join(taken) + '\n' if taken else code
 
 
@@ -610,7 +636,7 @@ def _messages(snapshot, config, environment, module, intent):
     return [{'role': 'system', 'content': SYSTEM_PROMPT + style}, {'role': 'user', 'content': json.dumps(payload)}]
 
 
-def _request_plan(messages, policy, start_time, cxx):
+def _request_plan(messages, policy, start_time, cxx, schema=Plan):
     """Ask the model for a Plan, retrying once with the problem. Returns (plan, attempts)."""
     from .python_quality import model_call
     for attempt in range(2):
@@ -618,9 +644,11 @@ def _request_plan(messages, policy, start_time, cxx):
         if remaining <= 5:
             raise ProviderError('Test generation exceeded its time limit for this module.')
         try:
-            plan = model_call(Plan, messages, min(300, remaining))
+            plan = model_call(schema, messages, min(300, remaining))
             code = plan.test_code
             names = test_names(code)
+            if not names and schema is MorePlan and not plan.scenarios:
+                return plan, attempt + 1
             if not names:
                 raise ValueError('The file contains no tests in the required format (' + ('TEST(Suite, Name)' if cxx else 'void test_x(void)') + ').')
             duplicates = sorted({n for n in names if names.count(n) > 1})
@@ -628,10 +656,14 @@ def _request_plan(messages, policy, start_time, cxx):
                 raise ValueError('Duplicate test names: ' + ', '.join(duplicates))
             if re.search(r'\bint\s+main\s*\(', code):
                 raise ValueError('The file must not define main(); the runner is generated.')
+            if outside_calls(code):
+                raise ValueError('The tests must not call system, popen, fork, exec or socket.')
             if names != [case.name for case in plan.scenarios]:
                 known = _descriptions(plan.scenarios)
                 plan = plan.model_copy(update={'scenarios': [Case(name=n, description=known.get(n) or _describe(n)) for n in names]})
             return plan, attempt + 1
+        except ProviderError:  # the server did not answer: the model has nothing to correct
+            raise
         except (ValueError, KeyError, TypeError) as failure:
             if attempt == 1:
                 raise ProviderError(f'The model did not return a valid test file after a retry: {str(failure)[:300]}') from failure
@@ -979,33 +1011,44 @@ def _test_path(directory, module, key, suffix=''):
 QUICK_COVERAGE_FLOOR = 50
 
 
-def _shard(snapshot, config, environment, module, intent, key, directory, policy, trial, quick, tracer=None):
-    started = monotonic()
-    messages = _messages(snapshot, config, environment, module, intent)
-    plan, attempts = _request_plan(messages, policy, started, module['cxx'])
+def _shard(context, module, key, quick):
+    """Every test of one firmware file: the first draft, the exact limits, then (Thorough) whatever is still untested."""
+    from . import cpp_completion
+    snapshot, config, policy, trial = (context[k] for k in ('snapshot', 'config', 'policy', 'trial'))
+    messages = _messages(snapshot, config, context['environment'], module, context['intent'])
+    plan, _ = _request_plan(messages, policy, monotonic(), module['cxx'])
     descriptions = _descriptions(plan.scenarios)
-    path = _test_path(directory, module, key)
+    path = _test_path(TEST_DIRECTORY, module, key)
     code = with_marker(plan.test_code, module['id'])
     record = None
     if trial is not None:
         code, record = self_check(snapshot, config, path, module['id'], code, trial, _repairer(messages, plan, descriptions, policy, module),
-                                  policy, _corrector(messages, plan, descriptions, policy, module), tracer)
+                                  policy, _corrector(messages, plan, descriptions, policy, module), context['tracer'])
     code = finalize(path, code, record)
-    files = [{'path': path, 'content': code}]
-    scenarios = [{'name': n, 'description': descriptions.get(n) or _describe(n)} for n in test_names(code)]
-    records = [record] if record else []
-    if trial is not None:
-        extra = _complete_edges(snapshot, config, policy, trial, messages, module, code, directory, key, tracer)
+    validate_proposal(snapshot, config, {'files': [{'path': path, 'content': code}], 'metadata': {}}, key)
+    result = {'module': module['id'], 'title': plan.title, 'depth': 'quick' if quick else 'thorough', 'files': [{'path': path, 'content': code}],
+              'scenarios': [{'name': n, 'description': descriptions.get(n) or _describe(n)} for n in test_names(code)], 'checks': [record] if record else [],
+              'selected': [{'path': module['id'], 'module': module['id'], 'public_symbols': module['symbols']}]}
+
+    def add(extra):
         if extra:
-            files.append(extra[0]); scenarios += extra[1]; records.append(extra[2])
-    # Thorough depth always completes coverage; Quick does too when the first draft reaches less than half of the file (the model
-    # sometimes returns only a few tests for a file with many public functions).
-    thin = (record or {}).get('coverage') and record['coverage'].get('percent', 100) < QUICK_COVERAGE_FLOOR
-    if trial is not None and (not quick or thin) and record and record.get('coverage') and record['coverage'].get('lines_missing'):
-        extra = _complete_coverage(snapshot, config, policy, trial, messages, module, code, record['coverage']['lines_missing'], directory, key, tracer)
-        if extra:
-            files.append(extra[0]); scenarios += extra[1]; records.append(extra[2])
-    return files, scenarios, records, plan.title, attempts
+            result['files'].append(extra[0]); result['scenarios'] += extra[1]; result['checks'].append(extra[2])
+
+    if trial is None:
+        return result
+    add(_complete_edges(context, module, messages, result['files'], key))
+    gaps = cpp_completion.complete_module(context, module, result, key) if not quick and context['probe'] else None
+    if gaps is None:
+        # Quick looks once more only when the first draft reaches less than half of the file (the model sometimes returns only
+        # a few tests for a file with many public functions).
+        coverage = (record or {}).get('coverage') or {}
+        if coverage.get('lines_missing') and (not quick or coverage.get('percent', 100) < QUICK_COVERAGE_FLOOR):
+            add(_complete_coverage(context, module, messages, result['files'], coverage['lines_missing'], key))
+        missing = [set(c['coverage']['lines_missing']) for c in result['checks'] if c.get('coverage')]
+        if missing:
+            gaps = {'lines': sorted(set.intersection(*missing)), 'changes': None, 'unmeasured': not quick, 'note': '' if quick else 'small planted mistakes could not be tried'}
+    result['untested'] = cpp_completion.untested(module, gaps)
+    return result
 
 
 EDGE_INSTRUCTION = (
@@ -1023,70 +1066,86 @@ EDGE_INSTRUCTION = (
     'the documentation says nothing about it and the code result cannot be derived from a rule.')
 
 
-def _complete_edges(snapshot, config, policy, trial, messages, module, code, directory, key, tracer=None):
+def extra_tests(context, module, messages, existing, instruction, path, purpose, rules=()):
+    """Ask for additional tests, then build, try and repair them. None when the model has nothing to add, False when it only
+    repeated tests that exist. A test for one of the given rules is kept under a new name instead."""
+    from requirements_store import linked_tests
+    snapshot, config, policy, trial, tracer = (context[k] for k in ('snapshot', 'config', 'policy', 'trial', 'tracer'))
+    follow = messages + [{'role': 'user', 'content': instruction}]
+    plan, _ = _request_plan(follow, policy, monotonic(), module['cxx'], MorePlan)
+    if not test_names(plan.test_code):
+        return None
+    code, descriptions = with_marker(plan.test_code, module['id']), _descriptions(plan.scenarios)
+    used = set(existing) | set(test_names(code))
+    for old in sorted({n for names in linked_tests(code, rules).values() for n in names} & set(existing)):
+        new = _free_name(old, 'rule', used)
+        used.add(new)
+        code = rename_test(code, old, new)
+        descriptions[new] = descriptions.get(old, '')
+    code = remove_tests(code, set(test_names(code)) & set(existing))
+    if not test_names(code):
+        return False
+    code, record = self_check(snapshot, config, path, module['id'], code, trial, _repairer(follow, plan, descriptions, policy, module), policy,
+                              _corrector(follow, plan, descriptions, policy, module), tracer)
+    code = finalize(path, code, record)
+    validate_proposal(snapshot, config, {'files': [{'path': path, 'content': code}], 'metadata': {}}, '')
+    record['purpose'] = purpose
+    return {'path': path, 'content': code}, [{'name': n, 'description': descriptions.get(n) or _describe(n)} for n in test_names(code)], record
+
+
+def example(files):
+    """The first test file, shown to the model as the one to continue."""
+    return {'role': 'assistant', 'content': json.dumps({'title': 'existing tests', 'scenarios': [], 'test_code': files[0]['content'][:60000]})}
+
+
+def _complete_edges(context, module, messages, files, key):
     """One automatic round of tests at the exact edge values of every documented limit. Failure here never loses the main file."""
+    name = PurePosixPath(module['id']).name
+    root = context['snapshot'].path / context['config']['component_root']
+    documented = module['source'] + '\n'.join(h['source'] for h in headers_for(root, module['id'], module['source']))
+    edges = [b for b in boundaries(module['source'], context=documented) if b.get('edge_values')]
+    if not edges:
+        return None
+    report('edges', f'Adding tests at the exact limits in {name}…')
+    listed = [{k: b[k] for k in ('value', 'comparison', 'limit', 'line', 'edge_values')} for b in edges]
     try:
-        root = snapshot.path / config['component_root']
-        source = read(root / module['id'])
-        documented = source + '\n'.join(h['source'] for h in headers_for(root, module['id'], source))
-        edges = [b for b in boundaries(source, context=documented) if b.get('edge_values')]
-        if not edges:
-            return None
-        report('edges', f'Adding tests at the exact limits in {PurePosixPath(module["id"]).name}…')
-        follow = messages + [{'role': 'assistant', 'content': json.dumps({'title': 'existing tests', 'scenarios': [], 'test_code': code})},
-                             {'role': 'user', 'content': EDGE_INSTRUCTION + '\nEdges:\n' + json.dumps(
-                                 [{k: b[k] for k in ('value', 'comparison', 'limit', 'line', 'edge_values')} for b in edges])}]
-        plan, _ = _request_plan(follow, policy, monotonic(), module['cxx'])
-        extra = with_marker(plan.test_code, module['id'])
-        clashes = set(test_names(extra)) & set(test_names(code))
-        if clashes:
-            extra = remove_tests(extra, clashes)
-        if not test_names(extra):
-            return None
-        descriptions = _descriptions(plan.scenarios)
-        path = _test_path(directory, module, key, '_edges')
-        extra, record = self_check(snapshot, config, path, module['id'], extra, trial, _repairer(follow, plan, descriptions, policy, module),
-                                   policy, _corrector(follow, plan, descriptions, policy, module), tracer)
-        extra = finalize(path, extra, record)
-        record['purpose'] = 'edge values: exactly at, just below and just above every limit'
-        return {'path': path, 'content': extra}, [{'name': n, 'description': descriptions.get(n) or _describe(n)} for n in test_names(extra)], record
+        return extra_tests(context, module, messages + [example(files)], names_in(files), EDGE_INSTRUCTION + '\nEdges:\n' + json.dumps(listed),
+                           _test_path(TEST_DIRECTORY, module, key, '_edges'), 'edge values: exactly at, just below and just above every limit')
     except ProviderError as error:
-        report('edges', f'Limit tests for {PurePosixPath(module["id"]).name} were left out: {str(error)[:300]}')
+        report('edges', f'Limit tests for {name} were left out: {str(error)[:300]}')
         return None
 
 
-def _complete_coverage(snapshot, config, policy, trial, messages, module, code, missing, directory, key, tracer=None):
+def _complete_coverage(context, module, messages, files, missing, key):
     """One automatic round of tests aimed at lines the first draft never runs. Failure here never loses the main file."""
+    name = PurePosixPath(module['id']).name
+    blocks = _missing_blocks(module['source'], missing)
+    if not blocks:
+        return None
+    report('coverage', f'Adding tests for parts of {name} the first tests did not reach…')
     try:
-        source = read(snapshot.path / config['component_root'] / module['id'])
-        blocks = _missing_blocks(source, missing)
-        if not blocks:
-            return None
-        report('coverage', f'Adding tests for parts of {PurePosixPath(module["id"]).name} the first tests did not reach…')
-        follow = messages + [{'role': 'assistant', 'content': json.dumps({'title': 'existing tests', 'scenarios': [], 'test_code': code})},
-                             {'role': 'user', 'content': COVERAGE_INSTRUCTION + '\nNever-executed blocks:\n' + json.dumps(blocks)}]
-        plan, _ = _request_plan(follow, policy, monotonic(), module['cxx'])
-        extra = with_marker(plan.test_code, module['id'])
-        clashes = set(test_names(extra)) & set(test_names(code))
-        if clashes:
-            extra = remove_tests(extra, clashes)
-        if not test_names(extra):
-            return None
-        descriptions = _descriptions(plan.scenarios)
-        path = _test_path(directory, module, key, '_paths')
-        extra, record = self_check(snapshot, config, path, module['id'], extra, trial, _repairer(follow, plan, descriptions, policy, module),
-                                   policy, _corrector(follow, plan, descriptions, policy, module), tracer)
-        extra = finalize(path, extra, record)
-        record['purpose'] = 'coverage completion: paths the first draft never ran'
-        return {'path': path, 'content': extra}, [{'name': n, 'description': descriptions.get(n) or _describe(n)} for n in test_names(extra)], record
+        return extra_tests(context, module, messages + [example(files)], names_in(files), COVERAGE_INSTRUCTION + '\nNever-executed blocks:\n' + json.dumps(blocks),
+                           _test_path(TEST_DIRECTORY, module, key, '_paths'), 'coverage completion: paths the first draft never ran')
     except ProviderError as error:
-        report('coverage', f'Tests for unreached parts of {PurePosixPath(module["id"]).name} were left out: {str(error)[:300]}')
+        report('coverage', f'Tests for unreached parts of {name} were left out: {str(error)[:300]}')
         return None
 
 
 # ---------------------------------------------------------------- public steps
 
-def validate_proposal(snapshot, config, proposal, key):
+def outside_calls(code):
+    """Process or network calls in a test. The same words in a comment or a text are fine."""
+    return re.search(r'\b(system|popen|fork|execv?p?e?|socket)\s*\(', re.sub(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"', ' ', code, flags=re.S))
+
+
+def saved_differently(root, f):
+    """The project has a file at this path that is not the same test (tests may have been saved into the project before)."""
+    target = root / f['path']
+    return target.exists() and (not target.is_file() or read(target).replace('\r\n', '\n').rstrip() != f.get('content', '').rstrip())
+
+
+def validate_proposal(snapshot, config, proposal, key, approved=False):
+    """approved: these tests only run beside the project, so a file with the same name in it does not matter."""
     metadata = proposal.get('metadata', {})
     files = proposal.get('files')
     if not isinstance(files, list) or not files:
@@ -1097,9 +1156,9 @@ def validate_proposal(snapshot, config, proposal, key):
         path = relative(f.get('path', ''), allow_dot=False)
         if not path.endswith(('.c', '.cpp', '.cc')):
             raise ProviderError(f'{path} must be a C or C++ source file.')
-        if (root / path).exists():
-            raise ProviderError(f'The generated test path {path} already exists in this source revision; no file was overwritten.')
         code = f.get('content', '')
+        if not approved and isinstance(code, str) and saved_differently(root, {'path': path, 'content': code}):
+            raise ProviderError(f'The generated test path {path} already exists in this source revision with other content; no file was overwritten.')
         if not isinstance(code, str) or not code.strip() or len(code) > 250000:
             raise ProviderError(f'Generated code for {path} is empty or exceeds the supported size.')
         module = re.search(r'tracefold-module:\s*(\S+)', code[:400])
@@ -1114,7 +1173,7 @@ def validate_proposal(snapshot, config, proposal, key):
             raise ProviderError(f'{path} contains duplicate test names: {", ".join(duplicates)}.')
         if re.search(r'\bint\s+main\s*\(', code):
             raise ProviderError(f'{path} must not define main().')
-        if re.search(r'\b(system|popen|fork|execv?p?e?|socket)\s*\(', code):
+        if outside_calls(code):
             raise ProviderError(f'{path} uses process or network calls, which tests may not use.')
         if unchecked_tests(code):
             raise ProviderError(f'Every test must assert something and none may be skipped ({", ".join(sorted(unchecked_tests(code))[:5])} in {path}).')
@@ -1126,7 +1185,43 @@ def validate_proposal(snapshot, config, proposal, key):
     return {'files': validated, 'metadata': {**metadata, 'scenarios': scenarios, 'component_root': config['component_root'], 'language': 'c/c++'}}
 
 
-def generate(snapshot, config, environment, request, key, policy, trial=None, tracer=None):
+def rename_test(code, old, new):
+    if '.' in old:
+        suite, case = old.split('.')
+        return re.sub(r'(\bTEST(?:_F)?\s*\(\s*' + suite + r'\s*,\s*)' + case + r'(?=\s*\))', lambda m: m.group(1) + new.split('.')[1], code)
+    return re.sub(r'\b' + old + r'\b', new, code)
+
+
+def _free_name(old, suffix, used):
+    return next(n for n in (f'{old}_{suffix}', *(f'{old}_{suffix}_{i}' for i in range(2, 1000))) if n not in used)
+
+
+def rename_tests(result, taken):
+    """Two firmware files often get a test with the same name (test_init). Names are shown, counted and matched across the whole
+    draft, so a later one gets the name of its file added."""
+    stem = re.sub(r'\W', '_', PurePosixPath(result['module']).stem)
+    own = set(names_in(result['files']))
+    for f in result['files']:
+        for old in test_names(f['content']):
+            if old not in taken:
+                taken.add(old)
+                continue
+            new = _free_name(old, stem, taken | own)
+            taken.add(new)
+            f['content'] = rename_test(f['content'], old, new)
+            for scenario in result['scenarios']:
+                if scenario['name'] == old:
+                    scenario['name'] = new
+            for record in result['checks']:
+                if record['path'] == f['path']:
+                    record['preview'] = {new if n == old else n: p for n, p in record.get('preview', {}).items()}
+                    for item in record.get('corrected_to_spec', []):
+                        item['test'] = new if item['test'] == old else item['test']
+    return result
+
+
+def generate(snapshot, config, environment, request, key, policy, trial=None, tracer=None, probe=None):
+    from . import cpp_completion
     selection = request.get('selection', [])
     if not isinstance(selection, list) or not 1 <= len(selection) <= 50 or len(set(selection)) != len(selection):
         raise ProviderError('Choose between one and fifty firmware files to generate tests.')
@@ -1137,49 +1232,107 @@ def generate(snapshot, config, environment, request, key, policy, trial=None, tr
     if any(m not in modules for m in selection):
         raise ProviderError('A selected firmware file is unavailable or cannot be tested.')
     start = monotonic()
-    directory = TEST_DIRECTORY
-    reuse = request.get('reuse') or {}
     quick = request.get('depth') == 'quick'
-    files, scenarios, selected, checks, skipped, module_results = [], [], [], [], [], []
-    title = None
+    context = {'snapshot': snapshot, 'config': config, 'environment': environment, 'policy': policy, 'intent': intent, 'trial': trial, 'tracer': tracer, 'probe': probe}
+    save = request.get('checkpoint') or (lambda item: None)
     # Tests are written again when the accepted rules change, not only when the file does.
     rules_sha = ''.join(f"{r['id']}{r['text']}" for r in SYSTEM_RULES.get())
+    shas = {m: hashlib.sha256((modules[m]['source'] + rules_sha).encode()).hexdigest() for m in selection}
+
+    root = snapshot.path / config['component_root']
+
+    def checked(result):
+        """One file whose tests cannot be accepted must not stop the whole draft at the end, or be kept for the next check."""
+        validate_proposal(snapshot, config, {'files': result['files'], 'metadata': {'scenarios': result['scenarios']}}, key)
+        return result
+
+    def earlier(module):
+        item = (request.get('reuse') or {}).get(module + '@' + shas[module])
+        if not item or not item.get('files') or not all(f['path'].startswith(TEST_DIRECTORY + '/') for f in item['files']):
+            return None
+        # A Quick result, or one from before gaps were swept, does not stand in for a Thorough one.
+        if not (quick or trial is None or item.get('untested') and item.get('depth') == 'thorough'):
+            return None
+        item = copy.deepcopy(item)
+        for f in item['files']:
+            if saved_differently(root, f):  # saved into the project and edited there: these tests get a name of their own
+                new = re.sub(r'_[0-9a-z]{1,6}(\.\w+)$', f'_{key[:6]}' + r'\1', f['path'])
+                for record in item.get('checks', []):
+                    record['path'] = new if record.get('path') == f['path'] else record.get('path')
+                f['path'] = new
+        try:
+            return checked(item)
+        except ProviderError:
+            return None
+
+    def finish(item):
+        """Go on with a search that a lost server or a failed measurement cut short. The tests written so far stay."""
+        before, more, module = set(names_in(item['files'])), copy.deepcopy(item), modules[item['module']]
+        gaps = cpp_completion.complete_module(context, module, more, key)
+        if gaps is None:
+            return item
+        more['untested'] = cpp_completion.untested(module, gaps)
+        if len(more['files']) > len(item['files']):
+            more['rules_done'] = None
+        taken.difference_update(before)
+        try:
+            return checked(rename_tests(more, taken))
+        except ProviderError:
+            taken.update(before)
+            return item
+
+    reused = {m: item for m in selection if (item := earlier(m))}
+    unfinished = {m for m, item in reused.items() if not quick and probe and (item['untested'].get('stopped') or item['untested'].get('unmeasured'))}
+    taken = {n for item in reused.values() for n in names_in(item['files'])}
+    results, skipped = [], []
     for index, mod_id in enumerate(selection):
-        module = modules[mod_id]
-        sha = hashlib.sha256((module['source'] + rules_sha).encode()).hexdigest()
-        earlier = reuse.get(mod_id + '@' + sha)
-        if earlier and earlier.get('files') and all(f['path'].startswith(directory + '/') for f in earlier['files']):
+        if mod_id in reused:
             report('generate', f'{mod_id} has not changed; reusing its tests ({index + 1} of {len(selection)})…', index, len(selection))
-            files += earlier['files']; scenarios += earlier.get('scenarios', []); checks += earlier.get('checks', [])
-            selected += earlier.get('selected', []); module_results.append(earlier)
+            if mod_id in unfinished:
+                reused[mod_id] = finish(reused[mod_id])
+                save(reused[mod_id])
+            results.append(reused[mod_id])
             continue
         report('generate', f'Writing tests for {mod_id} ({index + 1} of {len(selection)})…', index, len(selection))
         try:
-            shard_files, shard_scenarios, records, title, _ = _shard(snapshot, config, environment, module, intent, key, directory, policy, trial, quick, tracer)
+            result = checked(rename_tests({**_shard(context, modules[mod_id], key, quick), 'sha': shas[mod_id]}, taken))
         except ProviderError as failure:
             if len(selection) == 1:
                 raise
             skipped.append({'module': mod_id, 'reason': str(failure)[:600]})
             continue
-        chosen = [{'path': mod_id, 'module': mod_id, 'public_symbols': module['symbols']}]
-        files += shard_files; scenarios += shard_scenarios; checks += records; selected += chosen
-        module_results.append({'module': mod_id, 'sha': sha, 'files': shard_files, 'scenarios': shard_scenarios, 'checks': records, 'selected': chosen})
-    if not files:
+        save(result)
+        results.append(result)
+    if not results:
         raise ProviderError('No firmware file produced a valid test file. ' + '; '.join(f"{s['module']}: {s['reason'][:160]}" for s in skipped))
+    open_rules = {}
+    if SYSTEM_RULES.get():
+        if quick or trial is None:
+            open_rules = {r['id']: 'Not looked for in a quick check. Run Thorough to look for it.' for r in cpp_completion.rules_without_test(results)}
+        elif all(r.get('rules_done') is not None for r in results):
+            open_rules = {r['id']: next((x['rules_done'][r['id']] for x in results if r['id'] in x['rules_done']), cpp_completion.NO_TEST) for r in cpp_completion.rules_without_test(results)}
+        else:
+            open_rules = cpp_completion.complete_rules(context, modules, results, key)
+            finished = cpp_completion.NO_ANSWER not in open_rules.values()
+            for index, result in enumerate(results):
+                result['rules_done'] = ({} if index else open_rules) if finished else None
+                save(result)
     report('generate', 'Final checks…', len(selection), len(selection))
-    metadata = {'title': title if len(selection) == 1 and title else f'Draft tests for {len(module_results)} firmware files',
+    files, scenarios, checks, selected = ([x for r in results for x in r[part]] for part in ('files', 'scenarios', 'checks', 'selected'))
+    metadata = {'title': results[0].get('title') or 'Draft tests' if len(selection) == 1 else f'Draft tests for {len(results)} firmware files',
                 'scenarios': scenarios, 'context': {'selected': selected, 'scope': 'One firmware module per generation call, with its headers and automatic fakes'},
-                'test_directory': directory, 'component_root': config['component_root'], 'model': model_settings.model('test_model'),
+                'test_directory': TEST_DIRECTORY, 'component_root': config['component_root'], 'model': model_settings.model('test_model'),
                 'skipped_modules': skipped, 'self_check': checks,
                 'suite_check': {'together': 'every test runs in its own process, so tests cannot disturb each other'},
                 'seconds': round(monotonic() - start, 2), 'depth': 'quick' if quick else 'thorough',
-                'reused_modules': sum(1 for m in module_results if m in reuse.values()), 'module_results': module_results,
-                'hardware_family': config['family']}
+                'reused_modules': len(reused), 'module_results': results, 'hardware_family': config['family'],
+                'untested': {'rules': [{'id': r['id'], 'text': r['text'], 'reason': open_rules[r['id']]} for r in SYSTEM_RULES.get() if r['id'] in open_rules],
+                             'modules': [r['untested'] for r in results if r.get('untested')]}}
     metadata['system_file'] = {'rules': len(SYSTEM_RULES.get()), **check_rules(files, scenarios)} if SYSTEM_RULES.get() else {'rules': 0}
     return validate_proposal(snapshot, config, {'files': files, 'metadata': metadata}, key)
 
 
-def review(snapshot, config, environment, suite, rejected, corrections, policy, trial=None, tracer=None):
+def review(snapshot, config, environment, suite, rejected, corrections, policy, trial=None, tracer=None, probe=None):
     from .python_quality import CORRECTION_INSTRUCTION
     known = {f"{file['path']}::{name}" for file in suite['files'] for name in test_names(file['content'])}
     if not isinstance(rejected, list) or not isinstance(corrections, dict) or any(not isinstance(v, str) or not v.strip() or len(v) > 2000 for v in corrections.values()):
@@ -1190,13 +1343,15 @@ def review(snapshot, config, environment, suite, rejected, corrections, policy, 
     modules = catalog(snapshot, config)
     descriptions = {item['name']: item['description'] for item in suite['metadata'].get('scenarios', [])}
     checks = {item['path']: item for item in suite['metadata'].get('self_check', [])}
-    files = []
+    files, touched = [], set()
     for file in suite['files']:
         path, code = file['path'], file['content']
         module_id = re.search(r'tracefold-module:\s*(\S+)', code[:400]).group(1).rstrip('*/').strip()
         module = modules.get(module_id) or {'id': module_id, 'cxx': path.endswith(('.cpp', '.cc')), 'symbols': []}
         drop = {k.split('::', 1)[1] for k in rejected if k.startswith(path + '::')}
         fix = {k.split('::', 1)[1]: t for k, t in corrections.items() if k.startswith(path + '::')}
+        if drop or fix:
+            touched.add(module_id)
         if drop:
             code = remove_tests(code, drop)
         if fix:
@@ -1224,10 +1379,11 @@ def review(snapshot, config, environment, suite, rejected, corrections, policy, 
     metadata = {**suite['metadata'], 'scenarios': [{'name': n, 'description': descriptions.get(n, '')} for f in files for n in test_names(f['content'])],
                 'self_check': [checks[f['path']] for f in files if f['path'] in checks],
                 'review': {'rejected': sorted(rejected), 'corrected': sorted(corrections), 'kept': len(names)}}
-    return {'files': files, 'metadata': metadata}
+    from .cpp_completion import refresh
+    return {'files': files, 'metadata': refresh(metadata, files, touched, modules, probe, 'Its test was removed in the review.')}
 
 
-def strengthen(snapshot, config, environment, suite, strength, policy, key, trial=None, tracer=None):
+def strengthen(snapshot, config, environment, suite, strength, policy, key, trial=None, tracer=None, probe=None):
     modules = catalog(snapshot, config)
     gaps = {}
     for item in strength.get('survivors', []):
@@ -1277,6 +1433,8 @@ def strengthen(snapshot, config, environment, suite, strength, policy, key, tria
                 'self_check': checks, 'skipped_modules': skipped, 'model': model_settings.model('test_model'),
                 'strengthened_from': {'suite_id': suite['id'], 'score': strength.get('score'), 'previously_approved': [f['path'] for f in suite['files']]}}
     metadata.pop('review', None)
+    from .cpp_completion import refresh
+    metadata = refresh(metadata, files, {p for p in gaps if p not in {x['module'] for x in skipped}}, modules, probe, 'Its test was removed.')
     return validate_proposal(snapshot, config, {'files': files, 'metadata': metadata}, key)
 
 

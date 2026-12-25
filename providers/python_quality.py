@@ -25,10 +25,16 @@ LOCATION = re.compile(r'^([^\s:][^:\n]*?\.py):(\d+): ([A-Za-z_][\w.]*)', re.M)
 ASSERTION_LIKE = {'AssertionError', 'Failed'}  # 'Failed' covers pytest.raises "DID NOT RAISE"
 
 
+def context_size(messages, num_predict):
+    """The server silently cuts a prompt longer than its window, so a large firmware file gets a larger window."""
+    need = sum(len(m['content']) for m in messages) // 3 + num_predict
+    return next((size for size in (32768, 65536) if need <= size), 131072)
+
+
 def model_call(schema, messages, seconds, num_predict=8192, role='test_model', think=False):
     """One structured call to the company model; raises ProviderError on transport failure."""
     payload = {'model': model_settings.model(role), 'stream': False, 'think': think, 'format': schema.model_json_schema(),
-               'options': {'temperature': 0, 'num_ctx': 32768, 'num_predict': num_predict}, 'keep_alive': '5m', 'messages': messages}
+               'options': {'temperature': 0, 'num_ctx': context_size(messages, num_predict), 'num_predict': num_predict}, 'keep_alive': '5m', 'messages': messages}
     request = Request(model_settings.base_url() + '/api/chat', data=json.dumps(payload).encode(), headers={'Content-Type': 'application/json'})
     last = None
     for attempt in range(3):

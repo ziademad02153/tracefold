@@ -6,7 +6,7 @@ import {timeLabel} from './executionUi'
 
 type Rule={id:string;text:string;location:string;status:'proposed'|'accepted'|'rejected';origin:string}
 type RequirementDocument={id:string;repo:string;token:string;name:string;kind:string;size:number;uploaded_at:string;reviewed_at:string|null;picture_count?:number;pictures_read?:boolean;notes?:string[];ai?:{added:number;refused:number}|null;found_by:string;rules:Rule[]}
-type TraceRow={id:string;text:string;document:string;location:string;state:string;tests:{suite_id:string;path:string;test:string;status:string;detail?:string}[]}
+type TraceRow={id:string;text:string;document:string;location:string;state:string;why?:string;tests:{suite_id:string;path:string;test:string;status:string;detail?:string}[]}
 type Trace={rules:TraceRow[];counts:Record<string,number>;accepted:number;linking:string}
 
 const STATE_TEXT:Record<string,string>={passing:'Holds (tests pass)',failing:'Broken (a test fails)','partly run':'Partly checked','not run':'Tests not run yet','no test':'No test yet'}
@@ -109,7 +109,7 @@ export function Requirements({repo}:{repo:string}){
         <table className="clean-table"><thead><tr><th scope="col">Rule</th><th scope="col">Text</th><th scope="col">State</th><th scope="col">Tests</th></tr></thead><tbody>
           {trace.rules.map(row=><tr key={row.id+row.document}><td><b>{row.id}</b></td><td dir="auto">{row.text}<div className="muted">{row.document} · {row.location}</div></td>
             <td><span className={'status-badge trace-'+row.state.replace(' ','-')}>{STATE_TEXT[row.state]||row.state}</span></td>
-            <td>{row.tests.length?<ul className="plain-list">{row.tests.map(t=><li key={t.suite_id+t.path+t.test}><code>{t.test}</code> · {t.status}{t.detail&&<div dir="auto"><b>What happened:</b> {t.detail.slice(0,240)}</div>}</li>)}</ul>:'—'}</td></tr>)}
+            <td>{row.tests.length?<ul className="plain-list">{row.tests.map(t=><li key={t.suite_id+t.path+t.test}><code>{t.test}</code> · {t.status}{t.detail&&<div dir="auto"><b>What happened:</b> {t.detail.slice(0,240)}</div>}</li>)}</ul>:row.why||'—'}</td></tr>)}
         </tbody></table>
         <p className="muted">{trace.linking}</p></>}
     </section>}

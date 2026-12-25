@@ -75,6 +75,7 @@ try{
       assert(await p.locator('.type-chip',{hasText:type}).first().isVisible(),type)
     assert.equal(await p.locator('.type-chip',{hasText:/White-box|Black-box|Grey-box/}).count(),0)
     assert(await p.locator('.type-chip',{hasText:'Coverage gaps'}).isVisible())
+    assert.equal(await p.getByText(/min per file|minutes?\b/).count(),0,'no guessed times')
     await p.getByText('Quick',{exact:true}).click()
     assert.equal(await p.locator('.type-chip',{hasText:'Coverage gaps'}).count(),0)
   })
@@ -209,6 +210,29 @@ try{
     assert(await approve.isEnabled())
     assert(await p.getByText('The heater stops at 90.').first().isVisible())
   },firmwareDraft({path:'tests/test_src_heat_abc123.c',content:'#include "unity.h"\nvoid test_off(void) { TEST_FAIL(); }\nvoid test_on(void)\n{\n}\n'}))
+
+  await test('A draft says what is still not tested',async p=>{
+    await go(p,`execution/${profile.id}/generate/draft-one`)
+    const box=p.locator('details.untested')
+    await box.getByText('What is still not tested').waitFor()
+    await box.getByText('1 rule · 3 lines of code · 1 small change no test notices').waitFor()
+    assert(await box.getByText('The AI found no file that does this. It may be missing from the code.').isVisible())
+    await box.locator('code',{hasText:'src/heat.c'}).click()
+    assert(await box.getByText('heater_fault, line 40–42').isVisible())
+    assert(await p.getByText('Tests for heat',{exact:true}).count()<=1)
+  },({path,state})=>path==='executions/suites'?{json:[{...state.suites[0],files:[{path:'tests/test_src_heat_abc123.c',content:'void test_on(void) { }\n'},{path:'tests/test_src_heat_more1_abc123.c',content:'void test_more(void) { }\n'}],
+    metadata:{title:'Oven',scenarios:[],self_check:[],untested:{rules:[{id:'REQ-9',text:'The buzzer sounds at the end.',reason:'The AI found no file that does this. It may be missing from the code.'}],
+      modules:[{module:'src/heat.c',lines:3,stopped:false,parts:[{function:'heater_fault',from:40,to:42,code:'fault = 1;'}],changes:1,mistakes:[{line:12,code:'n++;',change:'`++` changed to `--`'}]}]}}}]}:undefined)
+
+  await test('A draft is called complete only when everything was measured',async p=>{
+    await go(p,`execution/${profile.id}/generate/draft-one`)
+    const box=p.locator('details.untested')
+    await box.getByText('1 file not measured completely').waitFor()
+    await box.locator('summary').first().click()
+    assert(await box.getByText('its tests changed after this was measured').isVisible())
+    assert.equal(await p.getByText('Nothing was left out in these files.').count(),0)
+  },({path,state})=>path==='executions/suites'?{json:[{...state.suites[0],metadata:{title:'Oven',scenarios:[],self_check:[],untested:{rules:[],
+    modules:[{module:'src/heat.c',lines:0,stopped:false,note:'its tests changed after this was measured',parts:[],changes:0,mistakes:[]}]}}}]}:undefined)
 
   await test('C++ firmware tests can be reviewed one by one',async p=>{
     await go(p,`execution/${profile.id}/generate/draft-one`)

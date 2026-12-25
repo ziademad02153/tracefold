@@ -39,7 +39,7 @@ export function JobProgress({job}:{job?:Job}){
           onClick={()=>void Notification.requestPermission().then(r=>setNotify(r==='granted'))}>Notify me when it is done</button>}
         {notify&&<span className="muted" style={{fontSize:'13px'}}>You will be notified when it is done.</span>}
         <button className="button secondary" style={{padding:'6px 14px',fontSize:'13px'}} disabled={stopping||!(job.state==='queued'||job.state==='running')}
-          onClick={()=>{if(window.confirm('Stop this operation? Nothing from this run will be saved.')){setStopping(true);void api('executions/jobs/'+job.id+'/cancel',{},'POST')}}}>{stopping?'Stopping…':'Stop'}</button>
+          onClick={()=>{if(window.confirm(job.kind==='pipeline'?'Stop this check? Files that are already finished are kept and used next time.':'Stop this operation? Nothing from this run will be saved.')){setStopping(true);void api('executions/jobs/'+job.id+'/cancel',{},'POST')}}}>{stopping?'Stopping…':'Stop'}</button>
       </div>
     </div>
   </div>

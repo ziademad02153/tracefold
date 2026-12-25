@@ -6,6 +6,7 @@ import {clearDraft,draftKey,keepDraft,readDraft} from './draftStorage'
 import {StatusBadge,statusText,timeLabel} from './executionUi'
 import {downloadText} from './download'
 import {BehaviourReview} from './BehaviourReview'
+import {Untested} from './Untested'
 import {StrengthPanel} from './StrengthPanel'
 import {JobProgress} from './JobProgress'
 import {runJob,type Job} from './jobs'
@@ -126,6 +127,7 @@ export function RepositorySuiteFlow({profile,view,onProfile,focusSuiteId,disable
         const item=await runJob<RepositorySuite>('executions/suites/'+suite.id+'/review',{suite_hash:suite.suite_hash,rejected,corrections},j=>{if(mounted.current)setJob(j as Job)})
         clearDraft(draftKey(suite.repo,suite.id,suite.suite_hash));if(mounted.current)adopt(item);await load()})}/>}
       {suite.state==='draft'&&edited&&<p className="notice">Save or discard your code edits before applying behaviour decisions.</p>}
+      <Untested suite={suite}/>
       {suite.state!=='draft'&&<ol className="suite-plan approved-behaviours">{scenarios.map(s=><li key={s.name}><strong>{s.description||s.name}</strong></li>)}</ol>}
       <details className="code-review" open={edited}><summary>{suite.state==='draft'?'Show or edit the test code (for programmers)':'Show the test code (for programmers)'}</summary>
       <details><summary>Test names and descriptions</summary><ol className="suite-plan">{scenarios.map(s=><li key={s.name}><strong>{s.name}</strong><p>{s.description}</p></li>)}</ol></details>

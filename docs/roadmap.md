@@ -37,6 +37,9 @@ Available for trial in the app. Choose a firmware folder or repository and Trace
 | Detection of Cortex-M (STM32 HAL, CMSIS), AVR, Arduino, ESP32 (ESP-IDF) and plain C/C++, decided by the evidence in the code; build defines read from Makefile, CMake (including symbol lists kept in variables), PlatformIO, CubeMX files and the chip's startup file | Done |
 | Missing SDK headers: built-in stand-ins for CMSIS-Core (NVIC, SCB, SysTick, DWT), FreeRTOS, CMSIS-RTOS v1/v2, ESP-IDF (errors, log, timer, GPIO, I2C, SPI master) and STM32 HAL; Kconfig settings (Zephyr, ESP-IDF) turned into `CONFIG_...` values | Done |
 | A folder with several firmware projects (one per board or chip): each file is built with its own project's chip settings and headers | Done |
+| Thorough goes on until it finds nothing new: lines never run, planted mistakes no test notices, rules without a test. The draft lists what is still not tested and why | Done |
+| A stopped or interrupted check keeps every finished file and goes on from there | Done |
+| `npm run check`: one command that says whether Docker, the ports, the AI server and its models are ready, and writes and runs one real test | Done |
 | Arduino libraries and sketches for AVR boards (Uno, Leonardo, Mega...) use the chip's real register names | Done |
 | Each firmware file built alone in a network-less Docker container (`tracefold-cpp:3`); every outside function becomes a controllable fake (fff), peripheral registers become ordinary memory | Done |
 | Unity for C, GoogleTest for C++; one process per test, memory and undefined-behaviour checking (AddressSanitizer, UBSan), hang detection, gcov line coverage | Done |
