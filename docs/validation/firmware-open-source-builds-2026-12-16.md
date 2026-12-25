@@ -2,6 +2,8 @@
 
 Date: 2026-12-16 · Provider `c-host` · Toolchain image `tracefold-cpp:2`
 
+> **Corrected on 2026-12-25:** only the first 80 files of a project were checked, and crazyflie-firmware has 204. The totals below are shares of the checked files. See the [new measurement](firmware-appliance-chips-2026-12-25.md).
+
 ## What was measured
 
 Before Tracefold can write or run a test for a firmware file, it has to build that file on its own on the PC, with automatic fakes for the hardware. This report measures only that step ("preparation") on nine public firmware projects chosen to be different from each other: chips, build systems, operating systems and folder layouts. Writing and running tests needs the company model server, which was not available on this day, so the quality of AI-written tests is not part of this report (see the [CleverCoffee report](firmware-host-2026-12-09.md) for that).

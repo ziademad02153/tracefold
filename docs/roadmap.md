@@ -38,13 +38,16 @@ Available for trial in the app. Choose a firmware folder or repository and Trace
 | Missing SDK headers: built-in stand-ins for CMSIS-Core (NVIC, SCB, SysTick, DWT), FreeRTOS, CMSIS-RTOS v1/v2, ESP-IDF (errors, log, timer, GPIO, I2C, SPI master) and STM32 HAL; Kconfig settings (Zephyr, ESP-IDF) turned into `CONFIG_...` values | Done |
 | A folder with several firmware projects (one per board or chip): each file is built with its own project's chip settings and headers | Done |
 | Arduino libraries and sketches for AVR boards (Uno, Leonardo, Mega...) use the chip's real register names | Done |
-| Each firmware file built alone in a network-less Docker container (`tracefold-cpp:2`); every outside function becomes a controllable fake (fff), peripheral registers become ordinary memory | Done |
+| Each firmware file built alone in a network-less Docker container (`tracefold-cpp:3`); every outside function becomes a controllable fake (fff), peripheral registers become ordinary memory | Done |
 | Unity for C, GoogleTest for C++; one process per test, memory and undefined-behaviour checking (AddressSanitizer, UBSan), hang detection, gcov line coverage | Done |
 | AI-written tests with trial run, build repair, failure judging backed by line-by-line gdb traces, correction against documented rules, removal of tests that stay wrong | Done |
 | Protection score: planted mistakes in the firmware (operators, limits, bit masks, removed calls) | Done |
 | Static checks (cppcheck) and undefined-behaviour notes shown on the results page | Done |
 | Arduino / ESP32 appliance firmware: C++ classes from other files faked with recorded calls, PlatformIO libraries, files in flash, over-the-air updates ([CleverCoffee results](validation/firmware-host-2026-12-09.md)) | Done |
-| 32-bit builds (the default for microcontrollers): `int`, `long` and pointers have 4 bytes as on the chip, so time counters wrap around and overflows happen where they do on the board. 8-bit AVR `int` (2 bytes) cannot be reproduced on the PC | Done |
+| 32-bit builds (the default for microcontrollers): `int`, `long` and pointers have 4 bytes as on the chip, so time counters wrap around and overflows happen where they do on the board. for chips whose `int` has 2 bytes, passing tests are repeated in a 16-bit simulator | Done |
+| Chips of home appliances: STM8, 8051, PIC, RL78, RX, MSP430, S08, Holtek, RISC-V, with their vendors' C and IDE project files ([results](validation/firmware-appliance-chips-2026-12-25.md)) | Done |
+| Whole firmware image on a virtual board (Renode), started from the project page | Done for a first start; scripted buttons and sensors are open |
+| Safety review: waits without a time limit, selected MISRA C rules | Done |
 | Trial builds on open-source firmware of different kinds ([results](validation/firmware-open-source-builds-2026-12-16.md)) | Done |
 | Acceptance on a real company firmware module | Open |
 
@@ -52,7 +55,7 @@ Available for trial in the app. Choose a firmware folder or repository and Trace
 
 | Area | State |
 |---|---|
-| Upload a specification (Word, PDF, Excel, text); rules with identifiers (REQ-12, SRS-3.1...) are found exactly, other "shall / must / يجب" sentences are suggested | Done |
+| Upload the system file (Word, PDF, Excel, text); rules with identifiers (REQ-12, SRS-3.1...) are found exactly, other "shall / must / يجب" sentences are suggested | Done |
 | A person accepts, edits, rejects or adds each rule; nothing counts before that | Done |
 | Traceability: each accepted rule shows the approved tests that name it and whether they passed in the latest run | Done |
 | AI reading of free-form specifications (rules without identifiers or "shall") | Open, needs the company model server |

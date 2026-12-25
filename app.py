@@ -406,9 +406,11 @@ execution_service.release_interrupted()  # jobs run in this process, so anything
 app.include_router(create_execution_router(execution_service, connected, job_manager))
 from project_management import create_project_management_router
 
+from board_api import create_board_router
 from requirements_store import RequirementStore, create_requirements_router
 
 requirement_store = RequirementStore(engine)
+app.include_router(create_board_router(connected, lambda r: LOCAL_PROJECTS.get(r)))
 app.include_router(create_requirements_router(requirement_store, connected, execution_service))
 
 

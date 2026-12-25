@@ -140,6 +140,36 @@ try{
     assert.match(await open.getAttribute('href'),/^#execution\//)
   })
 
+  await test('Virtual board runs a finished program and shows what the device wrote',async(p,s)=>{
+    await go(p,'project/'+encodeURIComponent('local/oven'))
+    await p.getByRole('button',{name:'Run on the virtual board'}).click()
+    await p.getByText('The program started and kept running').waitFor()
+    await p.getByText('oven ready').waitFor()
+    assert.deepEqual(s.board,{repo:'local/oven',image:'Debug/oven.elf',chip:'STM32F407',seconds:4})
+  },({path,method,body,state})=>{
+    if(path==='board'&&method==='POST'){state.board=body;return {json:{started:true,chip:'STM32F407',board:'stm32f4',device_seconds:4,real_seconds:9,instructions:1,serial:{usart1:'oven ready'},problems:[],missing_peripherals:[],limits:['x']}}}
+    if(path==='board')return {json:{images:[{path:'Debug/oven.elf',chip:'STM32F407'}]}}
+    if(path==='executions/profiles')return {json:[{...state.profile,repo:'local/oven',provider_id:'c-host'}]}
+  })
+
+  const systemFile=({path,method,body,state})=>{
+    const rule={id:'SYS-1',text:'The motor shall stop when the door opens.',location:'line 1',status:'proposed',origin:'document'}
+    if(path==='requirements'&&method==='POST'){state.uploaded=body;state.doc={id:'doc1',repo,token:'t1',name:body.name,kind:'Text',size:40,uploaded_at:'2026-12-25T10:00:00Z',reviewed_at:null,found_by:'identifiers',rules:[rule]};return {json:state.doc}}
+    if(path==='requirements')return {json:state.doc?[state.doc]:[]}
+    if(path==='requirements/trace'){const on=state.doc?.rules[0].status==='accepted';return {json:{accepted:on?1:0,linking:'',counts:on?{'no test':1}:{},rules:on?[{...rule,document:'system.txt',state:'no test',tests:[]}]:[]}}}
+    if(path==='requirements/doc1'&&method==='PUT'){state.doc={...state.doc,token:'t2',reviewed_at:'2026-12-25T10:01:00Z',rules:body.rules};return {json:state.doc}}
+  }
+  await test('System file can be uploaded, its rules accepted and followed to tests',async(p,s)=>{
+    await go(p,'requirements/'+encoded)
+    await p.getByText(/No system file yet/).waitFor()
+    await p.locator('#requirements-file').setInputFiles({name:'system.txt',mimeType:'text/plain',buffer:Buffer.from('SYS-1 The motor shall stop when the door opens.')})
+    await p.getByRole('button',{name:'Accept all waiting'}).click()
+    await p.getByRole('button',{name:'Save decisions'}).click()
+    await p.getByText('No test yet',{exact:true}).first().waitFor()
+    assert.equal(s.doc.rules[0].status,'accepted')
+    assert(s.uploaded.name==='system.txt')
+  },systemFile)
+
   await test('Draft review shows each behaviour as a sentence and asks for approval',async p=>{
     await go(p,`execution/${profile.id}/generate/draft-one`)
     await p.getByText('The price is reduced by the required percentage.').first().waitFor()

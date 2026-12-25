@@ -23,7 +23,7 @@
 
 **Tracefold** writes tests for your project with an AI model running on your company's own server. It runs those tests itself and fixes the broken ones before you see them. Each test is then shown to you as one plain sentence to keep or remove. Once you approve, it runs them, explains every failure in plain language and gives you a ready-made fix request. After the fix, it proves the change with the **same** approved tests.
 
-It is built for a company that makes home appliances, electronics and robots. **Python is fully supported today. C/C++ firmware (STM32 and other Cortex-M, ESP32 / ESP-IDF, AVR, Arduino, FreeRTOS, Zephyr settings, plain C/C++) is available as a preview: it is tested on the PC with fake hardware. Simulators and real boards come next.**
+It is built for a company that makes home appliances, electronics and robots. **Python is fully supported today. C/C++ firmware (STM32 and other Cortex-M, Renesas RL78/RX, STM8, 8051, PIC, MSP430, ESP32, AVR, Arduino, RISC-V, plain C/C++) is available as a preview: it is tested on the PC with fake hardware. Simulators and real boards come next.**
 
 ## Why Tracefold
 
@@ -93,11 +93,13 @@ For **C/C++ firmware**, these are added:
 | **Exact limits** | One test at, just below and just above every documented limit, with the expected result taken from the documentation |
 | **Memory safety** | Every test runs with memory and undefined-behaviour checking: out-of-bounds writes, overflows and bad pointers are reported in plain language |
 | **Code checker** | A static checker (cppcheck) lists risky code without running it |
+| **Virtual board** | The finished program (.elf) starts on a simulated chip; you see what it writes and whether it crashes |
+| **Safety review** | Waits without a time limit and risky constructions (selected MISRA C rules) are listed in plain language |
 | **Chip word size** | Firmware is built 32-bit by default, so `int`, `long` and pointers have 4 bytes as on the chip and time counters wrap around where they do on the board |
 
-## Requirements and traceability
+## System file and traceability
 
-Upload the product's specification (Word, PDF, Excel or text) on the **Requirements** tab. Tracefold reads it on this computer: rules with identifiers such as `REQ-12` or `SRS-3.1` are found exactly, and sentences with "shall", "must" or "يجب" are suggested as rules. A person accepts, edits, rejects or adds each rule; nothing counts before that. For every accepted rule the page then shows which approved tests check it (a test counts when its name, the comment above it, its body or its scenario names the rule) and whether they passed in the latest run, so untested and failing requirements stand out.
+Upload the product's system file (Word, PDF, Excel or text) on the **System file** tab. Tracefold reads it on this computer: rules with identifiers such as `REQ-12` or `SRS-3.1` are found exactly, and sentences with "shall", "must" or "يجب" are suggested as rules. A person accepts, edits, rejects or adds each rule; nothing counts before that. For every accepted rule the page then shows which approved tests check it (a test counts when its name, the comment above it, its body or its scenario names the rule) and whether they passed in the latest run, so untested and failing requirements stand out.
 
 ## Proven on real projects
 
@@ -111,7 +113,7 @@ Tracefold was run on public Python libraries using the same steps a first-time u
 
 The failure judge reached **6 / 6 correct verdicts** on injected real defects once execution traces were added ([report](docs/validation/draft-quality-2026-11-30.md)).
 
-For C/C++ firmware, on an STM32 sample with two planted bugs (an off-by-one frame length and an "at or above" limit), both bugs were caught, no test failed falsely and the protection score reached **78%** at Quick depth ([report](docs/validation/firmware-host-2026-12-03.md)). On [CleverCoffee](https://github.com/rancilio-pid/clevercoffee), open-source espresso-machine firmware (ESP32, C++, 13 libraries), Tracefold wrote 37 tests for the heater relay, timer and scale with **no false failures**, **99%** line coverage and a protection score of **71%** ([report](docs/validation/firmware-host-2026-12-09.md)). On nine public firmware projects of different kinds (AVR, Arduino, ESP-IDF, Zephyr, STM32 with FreeRTOS, folders holding many board projects), the share of files that build on the PC with fake hardware went from **18% to 86%** (181 of 211) without any manual settings ([report](docs/validation/firmware-open-source-builds-2026-12-16.md)).
+For C/C++ firmware, on an STM32 sample with two planted bugs (an off-by-one frame length and an "at or above" limit), both bugs were caught, no test failed falsely and the protection score reached **78%** at Quick depth ([report](docs/validation/firmware-host-2026-12-03.md)). On [CleverCoffee](https://github.com/rancilio-pid/clevercoffee), open-source espresso-machine firmware (ESP32, C++, 13 libraries), Tracefold wrote 37 tests for the heater relay, timer and scale with **no false failures**, **99%** line coverage and a protection score of **71%** ([report](docs/validation/firmware-host-2026-12-09.md)). On 31 public firmware projects, from washing machines, thermostats and an induction cooker to a drone, **536 of 615 files (87%)** can be tested on the PC with fake hardware and no manual settings ([report](docs/validation/firmware-appliance-chips-2026-12-25.md)).
 
 ## Embedded roadmap
 

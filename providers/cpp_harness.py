@@ -8,6 +8,7 @@ hardware calls without a device. Memory-mapped registers are backed by ordinary 
 Each test runs in its own process, so a crash or endless loop affects only that test
 and module-level state starts fresh every time.
 """
+import hashlib
 import json
 import os
 import re
@@ -16,14 +17,22 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
+
+try:
+    from cpp_declarations import Declarations  # beside this file inside the container
+except ImportError:
+    from .cpp_declarations import Declarations
 
 UNITY = Path('/opt/tracefold/unity')
 FFF = Path('/opt/tracefold/fff')
 WORK = Path('/tmp/tf')
 SHIM = WORK / 'shim'
+PLUGIN = Path('/opt/tracefold/tf_chip_plugin.so')
+CHIP16 = Path('/opt/tracefold/chip16/bin')  # compiler and simulator of a processor whose int has 2 bytes
 C_EXT = ('.c',)
 CXX_EXT = ('.cpp', '.cc', '.cxx', '.ino')
 TEST_FN = re.compile(r'^\s*void\s+(test\w*)\s*\(\s*(?:void)?\s*\)\s*\{', re.M)
@@ -64,36 +73,98 @@ HOST_H = r'''
 #ifndef TRACEFOLD_HOST_H
 #define TRACEFOLD_HOST_H
 #define TRACEFOLD_HOST 1
+#include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
-extern unsigned char tf_avr_io[0x10000];
+/* Data memory below 0x10000, where 8- and 16-bit chips keep their registers: address N is tf_low_memory[N]. */
+extern unsigned char tf_low_memory[0x10000];
+#define tf_avr_io tf_low_memory
+/* Special function registers of 8051 chips (0x80 to 0xFF), a space of their own. */
+extern unsigned char tf_sfr[0x100];
 void tf_reset_registers(void);
+/* Inline assembly is not executed: each piece is recorded here instead (last text, how many so far). */
+extern const char *tf_last_asm;
+extern unsigned long tf_asm_count;
+void tf_asm(const char *text);
+int tf_asm_value(const char *text, ...);
+int tf_asm_ran(const char *text);   /* how many times assembly starting with this text ran */
 #ifdef __cplusplus
 }
 #endif
+/* One bit of a byte-wide register, usable on both sides of an assignment. */
+typedef struct { unsigned char b0:1, b1:1, b2:1, b3:1, b4:1, b5:1, b6:1, b7:1; } tf_bits_t;
+typedef struct { unsigned short b0:1, b1:1, b2:1, b3:1, b4:1, b5:1, b6:1, b7:1, b8:1, b9:1, b10:1, b11:1, b12:1, b13:1, b14:1, b15:1; } tf_bits16_t;
+#define TF_BIT_(byte, n) (((volatile tf_bits_t *)&(byte))->b##n)
+#define TF_BIT(byte, n) TF_BIT_(byte, n)
+#define TF_BIT16_(word, n) (((volatile tf_bits16_t *)&(word))->b##n)
+#define TF_BIT16(word, n) TF_BIT16_(word, n)
 #endif
 '''
 
 HOST_C = r'''
 #define _GNU_SOURCE
+#include <stdarg.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
-unsigned char tf_avr_io[0x10000];
-/* Peripheral address windows of common microcontrollers (STM32, nRF, ESP32, SAM, Cortex-M core).
-   Mapping them as ordinary memory lets register code run; tests read and write the same registers. */
-static const struct { uintptr_t start, size; } tf_windows[] = {
-    {0x3FF00000u, 0x20200000u},  /* ESP32 DPORT .. STM32/nRF/SAM peripherals .. ESP32-S3/C3 0x6000_0000 */
-    {0xA0000000u, 0x00100000u},  /* STM32 FMC/QSPI control */
-    {0xE0000000u, 0x00100000u},  /* Cortex-M system control: NVIC, SysTick, SCB */
+#include <unistd.h>
+__attribute__((aligned(16))) unsigned char tf_low_memory[0x10000];
+__attribute__((aligned(16))) unsigned char tf_sfr[0x100];
+@PLACED@
+/* A number turned into a pointer (see tf_chip_plugin.cc): addresses below 0x10000 live in tf_low_memory. */
+void *tf_low_pointer(unsigned long address) { return address - 1 < 0xFFFF ? (void *)(tf_low_memory + address) : (void *)address; }
+unsigned long tf_low_number(const volatile void *pointer) {
+    uintptr_t number = (uintptr_t)pointer, base = (uintptr_t)tf_low_memory;
+    return number - base < 0x10000 ? number - base : number;
+}
+/* Address windows of microcontrollers that a PC program can map. Mapping them as ordinary memory lets register code run;
+   tests read and write the same registers. Flash reads as erased (0xFF) until a test writes to it. */
+static const struct { uintptr_t start, size; int flash; } tf_windows[] = {
+    {0x3FF00000u, 0x20200000u, 0},  /* ESP32 DPORT .. STM32/nRF/SAM peripherals .. ESP32-S3/C3 0x6000_0000 */
+    {0xA0000000u, 0x00100000u, 0},  /* STM32 FMC/QSPI control */
+    {0xE0000000u, 0x00100000u, 0},  /* Cortex-M system control: NVIC, SysTick, SCB */
+    {0x00010000u, 0x003F0000u, 0},  /* 20/24-bit data addresses: RL78 0xF0000, RX 0x80000, MSP430X, STM8 flash */
+#if @FLASH@
+    {0x08000000u, 0x00200000u, 1},  /* STM32/GD32 flash: settings kept in the last pages are read through pointers */
+    {0x1FFF0000u, 0x00010000u, 1},  /* STM32 system memory: unique id, factory calibration values */
+#endif
 };
-static unsigned char tf_mapped[sizeof tf_windows / sizeof tf_windows[0]];
+#define TF_WINDOWS (sizeof tf_windows / sizeof tf_windows[0])
+static unsigned char tf_mapped[TF_WINDOWS];
+const char *tf_last_asm = "";
+unsigned long tf_asm_count;
+static struct { const char *text; int times; } tf_asm_log[64];
+void tf_asm(const char *text) {
+    tf_last_asm = text;
+    tf_asm_count++;
+    for (unsigned i = 0; i < sizeof tf_asm_log / sizeof tf_asm_log[0]; i++) {
+        if (!tf_asm_log[i].text) tf_asm_log[i].text = text;
+        if (tf_asm_log[i].text == text || strcmp(tf_asm_log[i].text, text) == 0) { tf_asm_log[i].times++; return; }
+    }
+}
+int tf_asm_value(const char *text, ...) { tf_asm(text); return 0; }
+int tf_asm_ran(const char *text) {
+    int times = 0;
+    for (unsigned i = 0; i < sizeof tf_asm_log / sizeof tf_asm_log[0] && tf_asm_log[i].text; i++) {
+        const char *at = tf_asm_log[i].text;
+        while (*at == ' ' || *at == '\t' || *at == '\n') at++;
+        if (strncasecmp(at, text, strlen(text)) == 0) times += tf_asm_log[i].times;
+    }
+    return times;
+}
 void tf_reset_registers(void) {
     /* Registers read as zero at the start of every test; untouched pages cost nothing. */
-    for (unsigned i = 0; i < sizeof tf_windows / sizeof tf_windows[0]; i++)
-        if (tf_mapped[i]) madvise((void *)tf_windows[i].start, tf_windows[i].size, MADV_DONTNEED);
-    memset(tf_avr_io, 0, sizeof tf_avr_io);
+    for (unsigned i = 0; i < TF_WINDOWS; i++)
+        if (tf_mapped[i]) {
+            if (tf_windows[i].flash) memset((void *)tf_windows[i].start, 0xFF, tf_windows[i].size);
+            else madvise((void *)tf_windows[i].start, tf_windows[i].size, MADV_DONTNEED);
+        }
+    memset(tf_low_memory, 0, sizeof tf_low_memory);
+    memset(tf_sfr, 0, sizeof tf_sfr);
+    memset(tf_asm_log, 0, sizeof tf_asm_log);
+    tf_last_asm = "";
+    tf_asm_count = 0;
 }
 extern void __gcov_dump(void) __attribute__((weak));
 extern void __sanitizer_set_death_callback(void (*callback)(void)) __attribute__((weak));
@@ -102,14 +173,31 @@ __attribute__((constructor)) static void tf_map_registers(void) {
     /* Lines a test ran before a memory error still count as covered. */
     if (__sanitizer_set_death_callback) __sanitizer_set_death_callback(tf_save_coverage);
     /* Never replaces an existing mapping: if an address range is taken, that window is simply not provided. */
-    for (unsigned i = 0; i < sizeof tf_windows / sizeof tf_windows[0]; i++) {
+    for (unsigned i = 0; i < TF_WINDOWS; i++) {
         void *at = mmap((void *)tf_windows[i].start, tf_windows[i].size, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE, -1, 0);
         tf_mapped[i] = at == (void *)tf_windows[i].start;
         if (at != MAP_FAILED && !tf_mapped[i]) munmap(at, tf_windows[i].size);
+        if (tf_mapped[i] && tf_windows[i].flash) memset(at, 0xFF, tf_windows[i].size);
     }
 }
 '''
+
+
+def host_support(job):
+    """The C file with the registers' memory. Names the project puts at a fixed address (`char PA_ODR @0x5000;`) become
+    aliases of that address, so the name and the address are the same memory."""
+    lines = []
+    for name, (space, address) in sorted((job.get('placed') or {}).items()):
+        if not re.fullmatch(r'[A-Za-z_]\w*', name):
+            continue
+        base = 'tf_sfr' if space == 'sfr' else 'tf_low_memory'
+        if space == 'sfr' and address > 0xFF or address >= 0x10000:
+            lines.append(f'__asm__(".globl {name}\\n.set {name}, {address}");')
+        else:
+            lines.append(f'__asm__(".globl {name}\\n.set {name}, {base} + {address}");')
+    flash = '1' if job.get('family') in ('cortex-m', 'arduino', 'riscv') else '0'
+    return HOST_C.replace('@PLACED@', '\n'.join(lines)).replace('@FLASH@', flash)
 
 CMSIS_COMPILER = r'''
 /* Host replacement for the CMSIS compiler layer: intrinsics become plain C, interrupt state is observable. */
@@ -999,7 +1087,7 @@ def write_shims(job):
     (SHIM / 'family').mkdir(parents=True)
     (SHIM / 'tracefold_host.h').write_text(HOST_H)
     (WORK / 'support').mkdir(parents=True, exist_ok=True)
-    (WORK / 'support' / 'tf_host.c').write_text(HOST_C)
+    (WORK / 'support' / 'tf_host.c').write_text(host_support(job))
     family = job.get('family', 'generic')
     if family == 'cortex-m':
         for name in ('cmsis_compiler.h', 'cmsis_gcc.h', 'cmsis_armcc.h', 'cmsis_armclang.h', 'cmsis_armclang_ltm.h', 'cmsis_iccarm.h'):
@@ -1083,12 +1171,16 @@ def include_flags(job, module_dir=None):
     if job.get('family') == 'arduino' and arduino_avr(job):
         flags.append('-idirafter/usr/lib/avr/include')
     flags += ['-include', str(SHIM / 'tracefold_host.h')]
-    if (SHIM / 'project' / 'tf_kconfig.h').exists():
-        flags += ['-include', str(SHIM / 'project' / 'tf_kconfig.h')]
+    for forced in ('tf_dialect.h', 'tf_kconfig.h'):
+        # tf_dialect.h: words of the vendor's compiler. tf_kconfig.h: settings of a Zephyr or ESP-IDF project.
+        if (SHIM / 'project' / forced).exists():
+            flags += ['-include', str(SHIM / 'project' / forced)]
     if job.get('family') == 'arduino':
         # The Arduino build brings Arduino.h into every C++ file through the framework headers, so project headers
         # may use String or F() without including it themselves.
         flags += ['-include', str(SHIM / 'tf_arduino_first.h')]
+    if job.get('_sdk'):
+        flags += ['-include', job['_sdk']]  # names of a vendor header that is not in the project, worked out from the code
     return flags
 
 
@@ -1108,8 +1200,29 @@ BASE_FLAGS = ['-g', '-O0', '-w', '-fno-omit-frame-pointer', '-fno-common', '-fno
 
 
 def base_flags(job):
-    """Compiler flags for every build. With word_size 32, int, long and pointers have 4 bytes as on a 32-bit chip."""
-    return BASE_FLAGS + (['-m32'] if int(job.get('word_size', 64)) == 32 else [])
+    """Compiler flags for every build. With word_size 32, int, long and pointers have 4 bytes as on a 32-bit chip. Plain char,
+    the size of enums and the alignment of 8-byte values follow the chip's compiler too: `char c = 0xFF; if (c == 0xFF)` is
+    true on an ARM chip and false on a PC."""
+    flags = BASE_FLAGS + (['-m32'] if int(job.get('word_size', 64)) == 32 else [])
+    flags.append('-funsigned-char' if job.get('plain_char') == 'unsigned' else '-fsigned-char')
+    if not job.get('_gtest'):  # GoogleTest is a compiled library: both sides must agree on the layout of its classes
+        if job.get('short_enums'):
+            flags.append('-fshort-enums')
+        if job.get('align8') and int(job.get('word_size', 64)) == 32:
+            flags.append('-malign-double')
+    return flags
+
+
+def plugin_flags(job, calls=None):
+    """The compiler plugin that lets chip code run here: registers at low addresses, inline assembly, undeclared functions."""
+    if not PLUGIN.exists():
+        return []
+    flags = [f'-fplugin={PLUGIN}', '-fplugin-arg-tf_chip_plugin-asm=1']
+    if job.get('low_registers'):
+        flags.append('-fplugin-arg-tf_chip_plugin-low=1')
+    if calls:
+        flags.append(f'-fplugin-arg-tf_chip_plugin-calls={calls}')
+    return flags
 
 
 def tail(text, n=4000):
@@ -1444,17 +1557,26 @@ def module_includes(source):
 
 # ---------------------------------------------------------------- one unit
 
+SUPPORT, SUPPORT_LOCK = {}, threading.Lock()
+
+
 class Unit:
+    cxx_support = False
+    unity = None
+
     def __init__(self, job, spec, index, variant):
         if 'defines' in spec:
             # The module belongs to one of several firmware projects in the folder: its own chip settings and headers.
             job = dict(job, defines=spec['defines'], include_dirs=spec.get('include_dirs', job.get('include_dirs', [])),
                        vendor_include_dirs=spec.get('vendor_include_dirs', job.get('vendor_include_dirs', [])))
-        self.job, self.spec = job, spec
+        self.spec = spec
+        self.job = job = dict(job, _gtest=self.uses_gtest)
         self.root = Path(job['root'])
         self.module = spec['module']
         self.dir = WORK / f'u{index}' / variant
         self.dir.mkdir(parents=True, exist_ok=True)
+        if spec.get('declarations'):
+            self.declare(spec['declarations'])
         self.variant = variant
         mutation = job.get('mutation')
         if mutation and mutation.get('path') == self.module:
@@ -1476,15 +1598,45 @@ class Unit:
         self.cxx_objects = []
         self.cxx_methods = []
 
-    def compile(self, source, output, extra=()):
-        if source == self.source and re.search(r'\bint\s+main\s*\(', Path(source).read_text(errors='replace')):
+    def declare(self, text):
+        path = self.dir / 'tf_sdk.h'
+        path.write_text(text)
+        self.job['_sdk'] = str(path)
+
+    def compile(self, source, output, extra=(), calls=None):
+        if source == self.source and re.search(r'(?:^|\bint\s+|\bvoid\s+)main\s*\([^;{]*\)\s*(?://[^\n]*|/\*.*?\*/|\s)*\{', Path(source).read_text(errors='replace'), re.M | re.S):
             # The test program has its own main(); the firmware's becomes tf_app_main().
             extra = list(extra) + ['-Dmain=tf_app_main']
-        args = compiler(source, self.job) + self.flags + include_flags(self.job, self.module_dir) + list(extra) + ['-c', str(source), '-o', str(output)]
+        args = compiler(source, self.job) + self.flags + plugin_flags(self.job, calls) + include_flags(self.job, self.module_dir) + list(extra) \
+            + ['-c', str(source), '-o', str(output)]
         code, out, _ = sh(args, timeout=180)
         if out.strip():
             self.log.append(f'$ compile {Path(str(source)).name}\n' + out)
         return code == 0, out
+
+    def complete(self, module_obj, rounds=24):
+        """Compile the module. Names that the vendor's missing headers would declare are worked out from the code and the
+        compiler's messages, round by round, until the file builds or nothing new is learned."""
+        calls, known, log = self.dir / 'calls.txt', None, ''
+        for _ in range(rounds):
+            calls.unlink(missing_ok=True)
+            ok, out = self.compile(self.source, module_obj, calls=calls)
+            log = log or ('' if ok else out)
+            if MISSING_HEADER.search(out):
+                break
+            if ok and not calls.exists():
+                break
+            if known is None:
+                _, text, _ = sh(compiler(self.source, self.job) + base_flags(self.job) + include_flags(self.job, self.module_dir) + ['-E', '-w', str(self.source)], timeout=120)
+                known = Declarations(text, self.job.get('family', 'generic'), not str(self.source).endswith('.c'))
+            learned = known.calls(calls.read_text(errors='replace')) if ok else known.absorb(out)
+            if not learned:
+                break
+            self.declare(known.render())
+        if known and not ok and self.job.pop('_sdk', None):
+            # Guessing did not finish the job: report the compiler's first complaint about the project's own code.
+            return ok, log + ('\nAfter declaring the names of the missing header, this remains:\n' + out[:3000] if out != log else ''), None
+        return ok, out, known if known and self.job.get('_sdk') else None
 
     def all_missing_headers(self):
         """Every header the module (and the headers it reaches) includes but nobody has, found in one pass: the compiler
@@ -1534,12 +1686,28 @@ class Unit:
         self._direct_includes = used
         return used
 
+    def share_header_data(self, module_obj, *others):
+        """Some headers define variables instead of declaring them; the module, the fakes and the test each get a copy. The
+        module's copy is the one that counts: the same names become weak in the other objects."""
+        def defined(obj):
+            _, text, _ = sh(['nm', '-g', '--defined-only', str(obj)])
+            return {line.split()[-1] for line in text.splitlines() if len(line.split()) == 3 and line.split()[1] in 'BDRGS'}
+        mine = defined(module_obj)
+        if not hasattr(self, '_header_data'):
+            self._header_data = mine & defined(others[0])  # the fakes contain nothing of the module except its headers
+        for obj in others:
+            if self._header_data:
+                sh(['objcopy', *[f'--weaken-symbol={n}' for n in sorted(self._header_data)], str(obj)])
+
     def link(self, objects, output):
-        linker = 'g++' if self.cxx else 'gcc'
+        # A C file in an Arduino project still links the C++ core.
+        linker = 'g++' if self.cxx or self.cxx_support else 'gcc'
         libs = ['-lgtest', '-lgmock', '-pthread'] if self.uses_gtest else []
         if libs and int(self.job.get('word_size', 64)) == 32:
             libs = ['-L/opt/tracefold/gtest32'] + libs  # GoogleTest built for 32-bit
-        code, out, _ = sh([linker, *self.flags, '-no-pie', '-o', str(output), *map(str, objects), *libs, '-lm'], timeout=180)
+        # A 32-bit program normally starts at 0x08048000, inside the flash of STM32 chips; move it out of the way.
+        place = ['-Wl,-Ttext-segment=0x14000000'] if int(self.job.get('word_size', 64)) == 32 else []
+        code, out, _ = sh([linker, *self.flags, '-no-pie', *place, '-o', str(output), *map(str, objects), *libs, '-lm'], timeout=180)
         return code == 0, out
 
     @property
@@ -1547,15 +1715,26 @@ class Unit:
         return any(GTEST.search(t['content']) for t in self.spec.get('tests', []))
 
     def support_objects(self):
-        objects = []
-        for name in sorted(os.listdir(WORK / 'support')):
-            src = WORK / 'support' / name
-            obj = self.dir / (name + '.o')
-            ok, out = self.compile(src, obj)
-            if not ok:
-                raise BuildError('Tracefold support code did not compile:\n' + tail(out))
-            objects.append(obj)
-        return objects
+        """Tracefold's own C files (register memory, Arduino core...) and Unity, built once per set of compiler flags."""
+        flags = [f for f in self.flags if f != '--coverage']
+        job = {k: v for k, v in self.job.items() if k != '_sdk'}
+        key = hashlib.sha1(json.dumps([flags, job.get('defines', []), job.get('cxx_std'), job.get('c_std')]).encode()).hexdigest()[:16]
+        with SUPPORT_LOCK:
+            if key not in SUPPORT:
+                folder = WORK / 'objects' / key
+                folder.mkdir(parents=True, exist_ok=True)
+                objects = []
+                for name in sorted(os.listdir(WORK / 'support')):
+                    source, obj = WORK / 'support' / name, folder / (name + '.o')
+                    code, out, _ = sh([*compiler(source, job), *flags, *include_flags(job), '-c', str(source), '-o', str(obj)], timeout=180)
+                    if code != 0:
+                        raise BuildError('Tracefold support code did not compile:\n' + tail(out))
+                    objects.append(obj)
+                sh(['gcc', *flags, '-I' + str(UNITY), '-DUNITY_INCLUDE_DOUBLE', '-c', str(UNITY / 'unity.c'), '-o', str(folder / 'unity.o')])
+                SUPPORT[key] = (objects, folder / 'unity.o')
+            objects, self.unity = SUPPORT[key]
+        self.cxx_support = any(o.name.endswith(('.cpp.o', '.cc.o')) for o in objects)
+        return list(objects)
 
     def externals(self, module_obj, support):
         """Symbols the module needs from outside itself (other modules, drivers, the SDK)."""
@@ -1585,10 +1764,10 @@ class Unit:
         (self.dir / 'tf_cxx_fakes.h').write_text(CXX_FAKES_H)
         methods = []
         if self.source.suffix not in C_EXT:
-            methods = self.cxx_fakes([n for n in unresolved if '(' in n], includes)
+            methods = self.cxx_fakes([n for n in unresolved if '(' in n or re.fullmatch(r'[A-Za-z_]\w*(?:::\w+)+', n)], includes)
             self.cxx_methods = methods
             if methods:
-                classes = {split_signature(m)[0] for m in methods if split_signature(m)}
+                classes = {split_signature(m)[0] for m in methods if '(' in m and split_signature(m)}
                 unresolved = [n for n in unresolved if n not in methods and
                               not (n.startswith(('vtable for ', 'typeinfo for ', 'typeinfo name for ')) and n.split(' for ', 1)[1] in classes)]
         listed = ['/* C++ methods and functions from other files, faked: every call is recorded, results are zero until set.',
@@ -1628,14 +1807,15 @@ class Unit:
         """Recording fakes for C++ methods and functions defined in other files. Each is tried as a member, then as a free or
         static function; whatever the compiler still rejects is left out (and stays unresolved)."""
         self.cxx_objects = []
-        forms = {s: 'member' for s in signatures if split_signature(s)}
+        forms = {s: 'member' for s in signatures if '(' not in s or split_signature(s)}
         source = self.dir / 'tf_cxx_fakes.cpp'
         obj = self.dir / 'tf_cxx_fakes.o'
         for _ in range(6):
             lines = ['#include <utility>', *includes, '#include "tf_cxx_fakes.h"', 'template <class T> using tf_id = T;']
             at = {}
             for sig, form in forms.items():
-                code = cxx_fake(sig, form)
+                # A static data member of a class from another file: FOC::id
+                code = cxx_fake(sig, form) if '(' in sig else f'__attribute__((weak)) decltype({sig}) {sig}{{}};'
                 if code:
                     at[len(lines) + 1] = sig
                     lines.append(code)
@@ -1650,7 +1830,7 @@ class Unit:
             if not bad:
                 return []
             for sig in bad:
-                if forms[sig] == 'member' and cxx_fake(sig, 'free'):
+                if '(' in sig and forms[sig] == 'member' and cxx_fake(sig, 'free'):
                     forms[sig] = 'free'
                 else:
                     del forms[sig]
@@ -1728,6 +1908,7 @@ class Unit:
         ok, out = self.compile(fakes['source'], fakes_obj, ['-I' + str(FFF), '-I' + str(self.dir)])
         if not ok:
             return {'ok': False, 'stage': 'fakes', 'log': tail(out, 8000), 'fakes': fakes_public(fakes)}
+        self.share_header_data(module_obj, fakes_obj)
         result = {'ok': True, 'fakes': fakes_public(fakes), 'tests': [], 'binaries': {}}
         for test in self.spec.get('tests', []):
             path = self.dir / 'tests' / test['path']
@@ -1740,6 +1921,8 @@ class Unit:
                 result['tests'].append({'path': test['path'], 'ok': False, 'stage': 'test', 'log': tail(clean_paths(out, self.dir), 8000)})
                 continue
             gtest = bool(GTEST.search(test['content']))
+            if self._header_data:
+                self.share_header_data(module_obj, test_obj)
             objects = [module_obj, fakes_obj, test_obj, *self.companion_objects, *self.cxx_objects, *support]
             if gtest:
                 names = ['.'.join(m) for m in GTEST.findall(test['content'])]
@@ -1747,13 +1930,8 @@ class Unit:
                 names = TEST_FN.findall(test['content'])
                 runner = self.runner(names, is_cxx(test['path']))
                 runner_obj = self.dir / (runner.name + '.o')
-                unity_obj = self.dir / 'unity.o'
-                if not unity_obj.exists():
-                    self.compile(UNITY / 'unity.c', unity_obj, ['-I' + str(UNITY), '-DUNITY_INCLUDE_DOUBLE'])
                 self.compile(runner, runner_obj, ['-I' + str(UNITY), '-I' + str(FFF), '-I' + str(self.dir), '-DUNITY_INCLUDE_DOUBLE'])
-                objects += [runner_obj, unity_obj]
-                if gtest is False and is_cxx(test['path']):
-                    pass
+                objects += [runner_obj, self.unity]
             if gtest:
                 main = self.dir / 'tf_gtest_main.cpp'
                 main.write_text('#include <gtest/gtest.h>\n#include "tf_fakes.h"\nextern "C" void tf_reset_registers(void);\n'
@@ -1773,7 +1951,7 @@ class Unit:
                     ok, out = self.link(objects, binary)
             if not ok and self.source.suffix not in C_EXT:
                 # C++ methods only the test uses (for example the constructor of a class it passes in) get fakes too.
-                wanted = [n for n in sorted(set(UNDEFINED.findall(out))) if '(' in n and n not in self.cxx_methods]
+                wanted = [n for n in sorted(set(UNDEFINED.findall(out))) if ('(' in n or re.fullmatch(r'[A-Za-z_]\w*(?:::\w+)+', n)) and n not in self.cxx_methods]
                 if wanted:
                     test_includes = [l for l in module_includes(path) if 'tf_fakes' not in l and 'unity' not in l]
                     methods = self.cxx_fakes(self.cxx_methods + wanted, self.direct_includes() + test_includes)
@@ -1845,7 +2023,7 @@ def summarize_sanitizer(output):
 
 
 def run_test(binary, name, gtest, timeout):
-    env = dict(os.environ, ASAN_OPTIONS='detect_leaks=0:abort_on_error=0:allocator_may_return_null=1:print_summary=1',
+    env = dict(os.environ, ASAN_OPTIONS='detect_leaks=0:detect_odr_violation=0:abort_on_error=0:allocator_may_return_null=1:print_summary=1',
                UBSAN_OPTIONS='print_stacktrace=1', GCOV_PREFIX='', HOME='/tmp')
     args = [binary, '--gtest_filter=' + name, '--gtest_color=no'] if gtest else [binary, name]
     code, out, seconds = sh(args, timeout=timeout, env=env, cwd=str(Path(binary).parent))
@@ -1962,8 +2140,75 @@ def run_unit(job, spec, index):
             result.pop('_asan_segv', None)
             out['tests'].append({'id': test_id, 'name': name, 'path': test['path'], **result})
     if job.get('coverage', True):
+        numbers = chip_numbers(built[variants[0]][0], built[variants[0]][1], {t['id']: t['status'] for t in out['tests']})
+        if numbers:
+            out['chip_numbers'] = numbers
         out['coverage'] = coverage([u for u, _ in built.values()], 1 if spec['module'].endswith('.ino') else 0)
     return out
+
+
+CHIP16_C = r'''
+#include <stdarg.h>
+#include <string.h>
+unsigned char tf_sfr[0x100];
+const char *tf_last_asm = "";
+unsigned long tf_asm_count;
+void tf_asm(const char *text) { tf_last_asm = text; tf_asm_count++; }
+int tf_asm_value(const char *text, ...) { tf_asm(text); return 0; }
+int tf_asm_ran(const char *text) { return (int)tf_asm_count; }
+void tf_reset_registers(void) {}
+'''
+
+
+def chip_numbers(unit, report, results):
+    """Repeat the passing tests with 2-byte int, as on 8- and 16-bit chips: `seconds * 1000` is right on a PC and wrong there.
+    The module, its fakes and the test are built for a 16-bit processor and run in its instruction simulator."""
+    if int(unit.job.get('int_bytes', 4)) != 2 or not (CHIP16 / 'msp430-elf-run').exists() or unit.cxx or unit.source.suffix != '.c':
+        return None
+    job, folder = unit.job, unit.dir / 'chip16'
+    folder.mkdir(exist_ok=True)
+    flags = ['-mlarge', '-mcpu=msp430x', '-mhwmult=none', '-mcode-region=upper', '-mdata-region=upper', '-ffunction-sections', '-fdata-sections', '-O0', '-g', '-w', '-fno-common',
+             '-funsigned-char' if job.get('plain_char') == 'unsigned' else '-fsigned-char', *(['-fshort-enums'] if job.get('short_enums') else []),
+             '-std=' + job.get('c_std', 'gnu11'), '-I' + str(UNITY), '-I' + str(FFF), '-I' + str(unit.dir), '-DUNITY_POINTER_WIDTH=32', '-DUNITY_INCLUDE_DOUBLE']
+    gcc = str(CHIP16 / 'msp430-elf-gcc')
+
+    def build(source, extra=()):
+        obj = folder / (re.sub(r'\W', '_', Path(source).name) + '.o')
+        code, out, _ = sh([gcc, *flags, *include_flags(job, unit.module_dir), *extra, '-c', str(source), '-o', str(obj)], timeout=60)
+        return obj if code == 0 else None
+
+    support = folder / 'tf_chip16.c'
+    support.write_text(CHIP16_C)
+    renamed = ['-Dmain=tf_app_main'] if re.search(r'\bmain\s*\(', unit.source.read_text(errors='replace')) else []
+    common = [build(unit.source, renamed), build(unit.dir / 'tf_fakes.c'), build(support), build(UNITY / 'unity.c')]
+    if None in common:
+        return {'checked': 0, 'different': [], 'reason': 'the file does not build for a 16-bit processor'}
+    places = ['-Wl,--defsym=tf_low_memory=0', '-Wl,--gc-sections', '-Wl,--allow-multiple-definition']
+    places += [f'-Wl,--defsym={n}={a}' if space != 'sfr' else f'-Wl,--defsym={n}=tf_sfr+{a}' for n, (space, a) in (job.get('placed') or {}).items() if re.fullmatch(r'[A-Za-z_]\w*', n)]
+    checked, different = 0, []
+    for test in report['tests']:
+        if not test['ok'] or test['gtest']:
+            continue
+        obj = build(unit.dir / 'tests' / test['path'])
+        names = [n for n in test['names'] if results.get(test['path'] + '::' + n) == 'passed'][:60]
+        if not obj:
+            continue
+        for name in names:
+            runner = folder / 'run.c'
+            runner.write_text(f'#include "unity.h"\n#include "tf_fakes.h"\n__attribute__((weak)) void setUp(void) {{}}\n__attribute__((weak)) void tearDown(void) {{}}\nvoid {name}(void);\n'
+                              f'int main(void) {{ UnityBegin("t"); tf_reset_fakes(); UnityDefaultTestRun({name}, "{name}", 0); return UnityEnd(); }}\n')
+            main, binary = build(runner), folder / 'run.elf'
+            code, _, _ = sh([gcc, *flags, '-msim', str(main), *map(str, common), str(obj), *places, '-o', str(binary), '-lm'], timeout=60) if main else (1, '', 0)
+            if code != 0:
+                continue
+            code, out, _ = sh([str(CHIP16 / 'msp430-elf-run'), str(binary)], timeout=15)
+            match = [m for m in UNITY_LINE.finditer(out) if m.group(3) == name]
+            if not match:
+                continue
+            checked += 1
+            if match[-1].group(4) == 'FAIL':
+                different.append({'test': test['path'] + '::' + name, 'line': int(match[-1].group(2)), 'detail': (match[-1].group(5) or '').strip()})
+    return {'checked': checked, 'different': different}
 
 
 def probe_unit(job, spec, index):
@@ -1972,7 +2217,7 @@ def probe_unit(job, spec, index):
     unit.flags = base_flags(unit.job)
     support = unit.support_objects()
     module_obj = unit.dir / 'module.o'
-    ok, out = unit.compile(unit.source, module_obj)
+    ok, out, known = unit.complete(module_obj)
     if not ok:
         missing = set(MISSING_HEADER.findall(out))
         if missing:
@@ -1980,10 +2225,20 @@ def probe_unit(job, spec, index):
         return {'module': spec['module'], 'ok': False, 'log': tail(out, 6000), 'missing_headers': sorted(missing)}
     externals, _ = unit.externals(module_obj, support)
     fakes = unit.make_fakes(externals)
-    code, text, _ = sh(['gcc' if not unit.cxx else 'g++', '-c', *base_flags(unit.job), '-I' + str(FFF), '-I' + str(unit.dir), *include_flags(unit.job, unit.module_dir),
-                        *([] if not unit.cxx else ['-x', 'c++']), str(fakes['source']), '-o', str(unit.dir / 'f.o')])
-    return {'module': spec['module'], 'ok': code == 0, 'fakes': fakes_public(fakes), 'fakes_header': (unit.dir / 'tf_fakes.h').read_text(),
-            'log': '' if code == 0 else tail(text, 4000)}
+    fakes_obj = unit.dir / 'f.o'
+    ok, text = unit.compile(fakes['source'], fakes_obj, ['-I' + str(FFF), '-I' + str(unit.dir)])
+    report = {'module': spec['module'], 'ok': ok, 'fakes': fakes_public(fakes), 'fakes_header': (unit.dir / 'tf_fakes.h').read_text(), 'log': '' if ok else tail(text, 4000)}
+    if ok:
+        # The real question is whether a test can run: link the module with its fakes and an empty test program.
+        unit.share_header_data(module_obj, fakes_obj)
+        main = unit.dir / 'tf_probe_main.o'
+        linked, text = unit.link([module_obj, main, fakes_obj, *unit.companion_objects, *unit.cxx_objects, *support], unit.dir / 'probe')
+        if not linked:
+            lacking = [n for n in sorted(set(UNDEFINED.findall(text))) if not n.startswith(LIBRARY_PREFIXES)]
+            report.update(ok=False, lacking=lacking[:40], log='The file builds, but a test cannot be linked with it: nothing provides ' + ', '.join(lacking[:12]) + '\n' + tail(text, 2500))
+    if known:
+        report.update(declarations=known.render(), declared=known.summary())
+    return report
 
 
 def mutate(job):
@@ -2219,7 +2474,10 @@ def main():
             with ThreadPoolExecutor(max_workers=max(1, int(job.get('workers', 1)))) as pool:
                 result = {'units': list(pool.map(lambda pair: probe_unit(job, pair[1], pair[0]), enumerate(job['units'])))}
         elif action == 'run':
-            result = {'units': [run_unit(job, spec, i) for i, spec in enumerate(job['units'])]}
+            # Every module has its own folder and every test its own process, so modules can be built and run side by side.
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=max(1, int(job.get('workers', 1)))) as pool:
+                result = {'units': list(pool.map(lambda pair: run_unit(job, pair[1], pair[0]), enumerate(job['units'])))}
         elif action == 'mutate':
             result = mutate(job)
         elif action == 'existing':
@@ -2235,12 +2493,52 @@ def main():
     print('\n' + marker + json.dumps(result), flush=True)
 
 
+# Coding rules that matter for the safety of an appliance, in our own words. The numbers are those of MISRA C:2012, so a person
+# can look the rule up; the list helps a review and is not a certificate.
+SAFETY_RULES = {
+    '13.4': 'A value is assigned inside a condition; a comparison (==) was probably meant.', '16.3': 'A switch case runs on into the next one without a break.',
+    '16.4': 'A switch has no default branch, so an unexpected state is ignored instead of handled safely.', '17.2': 'A function calls itself; on a small chip this can use up the stack.',
+    '18.8': 'An array has a size known only while running; on a small chip this can use up the stack.', '21.3': 'Memory is taken from the heap while running (malloc/free); it can run out after days of use.',
+    '9.1': 'A variable may be read before it has a value.', '2.1': 'Code that can never run.', '17.4': 'A path through the function returns no value.',
+}
+WAIT = re.compile(r'\bwhile\s*\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)\s*(?:;|\{\s*(?:;|(?:__NOP|NOP|__nop|_nop_|nop)\s*\(\s*\)\s*;)?\s*\})')
+
+
+def endless_waits(path):
+    """while (!(SR & READY)); waits for hardware with no time limit: a broken sensor or bus then stops the whole appliance."""
+    text = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"', lambda m: re.sub(r'[^\n]', ' ', m.group()), Path(path).read_text(errors='replace'), flags=re.S)
+    for match in WAIT.finditer(text):
+        condition = match.group(1)
+        # while(1); is a deliberate stop; a counter, a clock or a second condition is a time limit.
+        if re.fullmatch(r'[\s(]*(?:1|true|TRUE)[\s)]*', condition) or re.search(r'--|\+\+|&&|time|tick|millis|count|retry|[<>]=?(?![<>])', re.sub(r'<<|>>|->', ' ', condition), re.I):
+            continue
+        if re.search(r'\}\s*$', text[max(0, match.start() - 40):match.start()]) and re.search(r'\bdo\s*\{[^{}]*\}\s*$', text[:match.start()][-600:]):
+            continue  # the end of a do { ... } while (...); loop that does work
+        yield text.count('\n', 0, match.start()) + 1, ' '.join(condition.split())[:80]
+
+
+def safety(files, flags):
+    found, per_rule = [], {}
+    for path in files:
+        for line, condition in endless_waits(path):
+            found.append((path, line, 'warning', 'waitsForever', f'Waits for ({condition}) without a time limit. If the hardware never answers, the appliance hangs until the watchdog resets it.'))
+    _, out, _ = sh(['cppcheck', '--addon=misra', '--enable=style', '--inline-suppr', '--quiet', '--template={file}|{line}|{severity}|{id}|{message}', *flags, *files], timeout=120)
+    for line in out.splitlines():
+        match = re.match(r'(.*?)\|(\d+)\|\w+\|misra-c2012-([\d.]+)\|', line)
+        if match and match.group(3) in SAFETY_RULES and match.group(1) in files:
+            key = (match.group(1), match.group(3))
+            per_rule[key] = per_rule.get(key, 0) + 1
+            if per_rule[key] <= 3:
+                found.append((match.group(1), int(match.group(2)), 'warning', 'MISRA ' + match.group(3), SAFETY_RULES[match.group(3)]))
+    return found
+
+
 def analyze(job):
     """Static analysis of the selected modules: problems found without running the code."""
     root = Path(job['root'])
     files = [str(root / s['module']) for s in job['units']]
     code, out, _ = sh(['cppcheck', '--enable=warning,performance,portability', '--inline-suppr', '--quiet',
-                       *(['--platform=unix32'] if int(job.get('word_size', 64)) == 32 else []),
+                       *(['--platform=avr8'] if int(job.get('int_bytes', 4)) == 2 else ['--platform=unix32'] if int(job.get('word_size', 64)) == 32 else []),
                        '--template={file}|{line}|{severity}|{id}|{message}', *include_flags(job), *files], timeout=300)
     findings = []
     for line in out.splitlines():
@@ -2248,6 +2546,8 @@ def analyze(job):
         if len(parts) == 5 and parts[2] in ('error', 'warning', 'performance', 'portability'):
             findings.append({'path': str(Path(parts[0]).relative_to(root)) if parts[0].startswith(str(root)) else parts[0],
                              'line': int(parts[1]) if parts[1].isdigit() else 0, 'severity': parts[2], 'id': parts[3], 'message': parts[4]})
+    for path, line, severity, rule, message in safety(files, include_flags(job)):
+        findings.append({'path': str(Path(path).relative_to(root)), 'line': line, 'severity': severity, 'id': rule, 'message': message})
     return {'findings': findings[:200]}
 
 

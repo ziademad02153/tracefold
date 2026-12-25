@@ -5,6 +5,7 @@ import type {ExecutionActivity,ExecutionProfile} from './executionTypes'
 import {StatusBadge,statusText,timeLabel,showRun} from './executionUi'
 import {ProjectActions} from './ProjectActions'
 import {ModelSelector} from './ModelSelector'
+import {VirtualBoard} from './VirtualBoard'
 import {JobProgress} from './JobProgress'
 import {runJob,waitForJob,type Job} from './jobs'
 
@@ -22,7 +23,7 @@ export function ProjectNavigation({repo,active,language}:{repo:string;active:'ov
         <p className="project-meta">{local?'Folder on this computer':<>GitHub · {repo.split('/')[0]}</>}{language?' · '+language:''}</p></div>
       <ProjectActions repo={repo}/>
     </div>
-    <nav className="project-tabs" aria-label="Project navigation">{([['overview','Overview','project'],['requirements','Requirements','requirements'],['runs','Run history','runs'],['ai-review','Pull request review','ai-review']] as const).filter(([key])=>!(local&&key==='ai-review')).map(([key,label,route])=><a key={key} href={'#'+route+'/'+encoded} aria-current={active===key?'page':undefined}>{label}</a>)}</nav>
+    <nav className="project-tabs" aria-label="Project navigation">{([['overview','Overview','project'],['requirements','System file','requirements'],['runs','Run history','runs'],['ai-review','Pull request review','ai-review']] as const).filter(([key])=>!(local&&key==='ai-review')).map(([key,label,route])=><a key={key} href={'#'+route+'/'+encoded} aria-current={active===key?'page':undefined}>{label}</a>)}</nav>
   </div>
 }
 
@@ -273,6 +274,8 @@ export function ProjectHome({repo}:{repo:string}){
         <span className="metric-note">{!profile?'Chosen for the language found: Python, or C/C++ firmware with fake hardware':firmware?'Built on this computer with fake hardware; no board needed':profile.environment?.target==='docker-linux'?'Fully isolated from this computer':'Your own Python setup is never changed'}</span>
       </article>
     </section>
+
+    {firmware&&repo.startsWith('local/')&&<VirtualBoard key={repo} repo={repo}/>}
 
     {targets.length>0&&<details className="surface files-panel">
       <summary><span className="eyebrow">Files in this project</span><strong style={{display:'block',fontSize:'18px',color:'var(--ink)',marginTop:'2px'}}>{targets.length} file{targets.length===1?'':'s'} Tracefold can test</strong></summary>

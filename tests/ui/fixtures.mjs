@@ -14,8 +14,8 @@ export async function fixture(page,override){
   const state={profile:clone(profile),suites:clone(suites),catalog:clone(catalog),discovery:clone(discovery),posts:[],activityFails:false}
   await page.route('**/api/**',async route=>{
     const req=route.request(),url=new URL(req.url()),path=url.pathname.replace('/api/',''),method=req.method()
-    const body=['POST','DELETE'].includes(method)?req.postDataJSON():undefined
-    if(['POST','DELETE'].includes(method))state.posts.push({path,body,method})
+    const body=['POST','PUT','DELETE'].includes(method)?req.postDataJSON():undefined
+    if(['POST','PUT','DELETE'].includes(method))state.posts.push({path,body,method})
     const custom=await override?.({path,method,body,state,page})
     if(custom){await route.fulfill(custom);return}
     let data

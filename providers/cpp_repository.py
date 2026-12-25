@@ -12,17 +12,22 @@ import re
 import shutil
 import tempfile
 from pathlib import Path, PurePosixPath
-from time import monotonic
+from time import monotonic, time
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from execution_core.contracts import ProviderError, identity, report
+from . import cpp_chips, cpp_dialects
+from .cpp_chips import FAMILIES
+from .cpp_projects import read_projects, settings_for
 from .docker_worker import command, remove, run_args
 
-IMAGE = 'tracefold-cpp:2'
+IMAGE = 'tracefold-cpp:3'
 RUNNER_DIR = Path(__file__).resolve().parent.parent / 'runner' / 'cpp'
 HARNESS = Path(__file__).with_name('cpp_harness.py')
+# What runs inside the container: the harness and the standard-library modules it imports.
+HARNESS_FILES = (HARNESS, Path(__file__).with_name('cpp_declarations.py'))
 SOURCE_EXT = ('.c', '.cpp', '.cc', '.cxx', '.ino')
 HEADER_EXT = ('.h', '.hpp', '.hh', '.hxx')
 # Folders that hold third-party or generated code: their headers are used, their sources are not tested.
@@ -36,17 +41,33 @@ ARCHIVES = Path(tempfile.gettempdir()) / 'tracefold-cpp-sources'
 ARCHIVE_LIMIT = 1_500_000_000
 
 
-def source_archive(snapshot):
+def source_archive(snapshot, config=None):
     """One tar of the project per content version, kept for the next runs (the newest few are kept). Version control
-    folders and files over 20 MB are left out. None when the project is too large to unpack into memory."""
-    key = hashlib.sha256(f'{snapshot.path.resolve()}|{snapshot.content_hash}'.encode()).hexdigest()[:24]
+    folders and files over 20 MB are left out. None when the project is too large to unpack into memory.
+
+    Files written for another compiler (`sbit LED = P1^3;`, `@far @interrupt`, `#include "..\\Inc\\Main.h"`) travel as plain C
+    with the same line numbers; what was rewritten is described in source.json next to the tar."""
+    component = (config or {}).get('component_root', '.')
+    hint = (config or {}).get('dialect', '')
+    key = hashlib.sha256(f'{snapshot.path.resolve()}|{snapshot.content_hash}|{component}|{hint}|{cpp_dialects.VERSION}'.encode()).hexdigest()[:24]
     target = ARCHIVES / key / 'source.tar'
-    if target.exists():
+    if target.exists() and target.with_suffix('.json').exists():
+        os.utime(target.parent)  # in use
         return target if target.stat().st_size <= ARCHIVE_LIMIT else None
+    import io
     import tarfile
     target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.with_suffix('.partial')
+    partial = target.with_name(f'source-{uuid4().hex[:8]}.partial')
     root = snapshot.path.resolve()
+    base = root / component
+
+    def source_text(name):
+        path = base / name
+        return path.read_bytes().decode('latin-1') if path.stat().st_size <= 8_000_000 else None
+
+    changed, placed, dialect, defines = cpp_dialects.convert(walk(base), source_text, hint, skip=is_vendor)
+    prefix = '' if component == '.' else component.strip('/') + '/'
+    changed = {prefix + name: text for name, text in changed.items()}
 
     def keep(info):
         name = info.name.rsplit('/', 1)[-1]
@@ -55,22 +76,37 @@ def source_archive(snapshot):
         info.uid = info.gid = 0
         info.uname = info.gname = ''
         info.mode = 0o755 if info.isdir() else 0o644
-        return info
+        return None if info.isfile() and info.name in changed else info
 
     with tarfile.open(partial, 'w') as tar:
         for child in sorted(root.iterdir()):
             tar.add(child, arcname=child.name, filter=keep)
+        for name, text in sorted(changed.items()):
+            data = text.encode('latin-1', errors='replace')
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(data), 0o644
+            tar.addfile(info, io.BytesIO(data))
+    target.with_suffix('.json').write_text(json.dumps({'dialect': dialect, 'placed': placed, 'defines': defines, 'rewritten': sorted(changed)}), encoding='utf-8')
     partial.replace(target)
-    for old in sorted(ARCHIVES.iterdir(), key=lambda d: d.stat().st_mtime)[:-4]:
+    # Another project may be building from its copy right now: only copies unused for two hours are removed.
+    unused = [d for d in ARCHIVES.iterdir() if time() - d.stat().st_mtime > 7200]
+    for old in sorted(unused, key=lambda d: d.stat().st_mtime)[:-4]:
         shutil.rmtree(old, ignore_errors=True)
     return target if target.stat().st_size <= ARCHIVE_LIMIT else None
+
+
+def source_notes(snapshot, config):
+    """What the copy that is built differs in: the compiler the code was written for and the names with a fixed address."""
+    archive = source_archive(snapshot, config)
+    try:
+        return json.loads(archive.with_suffix('.json').read_text(encoding='utf-8')) if archive else {}
+    except (OSError, ValueError):
+        return {}
 
 
 # Files are built in parallel inside the container: half the computer's cores, between 2 and 6.
 WORKERS = max(2, min(6, (os.cpu_count() or 4) // 2))
 DEFINE = re.compile(r'[A-Za-z_]\w*(=[^\s"\'`$;|&<>]{0,150})?')
-FAMILIES = ('generic', 'cortex-m', 'avr', 'arduino', 'esp32')
-
 
 class Config(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
@@ -84,12 +120,19 @@ class Config(BaseModel):
     test_timeout: int = Field(default=10, ge=2, le=60)
     memory_check: bool = True
     word_size: int = 64  # 32: int, long and pointers have 4 bytes, as on 32-bit microcontrollers
+    plain_char: str = 'signed'  # what `char` without signed/unsigned means to the chip's compiler
+    short_enums: bool = False  # an enum takes one byte when its values fit
+    int_bytes: int = 4  # 2: the chip calculates with 16-bit int; the tests are repeated that way
+    dialect: str = Field(default='', max_length=40)  # the vendor compiler the code was written for
+
+
+# Settings added later, with the value that means "as before": profiles saved without them stay valid.
+LATER_SETTINGS = {'word_size': 64, 'plain_char': 'signed', 'short_enums': False, 'int_bytes': 4, 'dialect': ''}
 
 
 def inputs_identity(config):
-    """Identity of the settings an environment was prepared for. The 64-bit default is left out, so environments
-    prepared before the word-size setting existed stay valid."""
-    return identity({k: v for k, v in config.items() if not (k == 'word_size' and v == 64)})
+    """Identity of the settings an environment was prepared for."""
+    return identity({k: v for k, v in config.items() if not (k in LATER_SETTINGS and v == LATER_SETTINGS[k])})
 
 
 def compiler_errors(log, limit=6000):
@@ -173,25 +216,45 @@ def module_symbols(source, cxx=False):
     return list(dict.fromkeys(names))
 
 
-def detect_family(texts, files):
-    """The hardware family with the most evidence. Headers the project itself contains do not count as SDK evidence
-    (a project file named esp_link.h does not make an STM32 project an ESP32 one)."""
+TARGETS = {'stm8': r'-mstm8', 'mcs51': r'-mmcs51', 'msp430': r'-mmcu=msp430|msp430-(?:elf-)?gcc', 'rl78': r'rl78-elf', 'rx': r'rx-elf', 'avr': r'-mmcu=at|avr-gcc', 'cortex-m': r'-mcpu=cortex-m',
+           'riscv': r'riscv\w*-(?:unknown-)?elf', 'pic': r'\bxc8\b|-mpic1'}
+
+
+def detect_family(texts, files, projects=(), dialect='', build=''):
+    """The hardware family with the most evidence: the chip an IDE project names, the words of a vendor's compiler, then the
+    vendor headers that are included."""
     joined = '\n'.join(texts)
     if any(f.endswith('.ino') for f in files) or re.search(r'#\s*include\s*[<"]Arduino\.h[>"]', joined):
         return 'arduino'
-    own = {PurePosixPath(f).name.lower() for f in files}
+    scores = cpp_chips.header_votes(texts, files)
+    if any(PurePosixPath(f).name in ('sdkconfig', 'sdkconfig.defaults') for f in files):
+        scores['esp32'] = scores.get('esp32', 0) + 5
+    for project in projects:
+        family = cpp_chips.family_of_chip(project.chip) if project.chip else ''
+        if family:
+            scores[family] = scores.get(family, 0) + 50
+    if dialect in cpp_dialects.FAMILY_OF:
+        family = cpp_dialects.FAMILY_OF[dialect]
+        scores[family] = scores.get(family, 0) + {'armcc': 2, 'cosmic': 5}.get(dialect, 30)
+    for family, pattern in TARGETS.items():  # the compiler a Makefile calls
+        if re.search(pattern, build):
+            scores[family] = scores.get(family, 0) + 25
+    best = max(scores, key=lambda k: scores[k], default='generic')
+    return best if scores.get(best) else 'generic'
 
-    def count(pattern, sdk_outside=False):
-        # ESP-IDF is never copied into a project, so an esp_*.h the project contains is its own file. Vendor SDKs of
-        # other families (STM32 HAL, CMSIS) are usually copied in, so they count wherever they are.
-        return sum(1 for text in texts for header in re.findall(pattern, text) if not sdk_outside or PurePosixPath(header).name.lower() not in own)
 
-    scores = {'avr': count(r'#\s*include\s*<(avr/\w+\.h)>'),
-              'esp32': count(r'#\s*include\s*[<"]((?:esp_\w+|freertos/FreeRTOS|driver/\w+|nvs_flash|sdkconfig)\.h)[>"]', sdk_outside=True)
-                       + 5 * any(PurePosixPath(f).name in ('sdkconfig', 'sdkconfig.defaults') for f in files),
-              'cortex-m': count(r'#\s*include\s*[<"]((?:stm32\w+|core_cm\w+|cmsis_\w+|nrf\w*|sam\w+|LPC\w+|fsl_\w+|MK\w+)\.h)[>"]')}
-    best = max(scores, key=lambda k: scores[k])
-    return best if scores[best] else 'generic'
+def ide_settings(projects):
+    """Symbols and header folders of the IDE projects, in their own order (the order decides between headers of one name)."""
+    defines, folders = [], []
+    for project in projects[:1]:
+        defines += project.defines
+        folders += project.include_dirs
+    chip = projects[0].chip if projects else ''
+    if projects and re.match(r'PIC1', chip, re.I):
+        defines.append('_' + re.sub(r'\W', '', chip)[3:].upper())
+    if chip.upper().startswith('MSP430'):
+        defines.append(f'__{chip.upper()}__')
+    return [d for d in dict.fromkeys(defines) if DEFINE.fullmatch(d)], folders
 
 
 def detect_defines(root, files, family):
@@ -390,7 +453,9 @@ def firmware_roots(root, files):
         path = PurePosixPath(name)
         folder = str(path.parent)
         marker = path.name.lower()
-        if marker.endswith(('.ioc', '.uvprojx', '.uvproj', '.ewp')) or marker in ('platformio.ini', '.cproject'):
+        if re.fullmatch(r'(?i)mdk.*|.*keil.*|ewarm.*|.*iar|stm32cubeide|sw4stm32|truestudio|e2studio|nbproject|project|projects?_?files?', path.parent.name) and marker.endswith(('.uvprojx', '.uvproj', '.ewp', '.cproject', '.xml')):
+            folder = str(path.parent.parent)  # MDK-ARM/x.uvprojx describes the folder that holds Src and Inc
+        if marker.endswith(('.ioc', '.uvprojx', '.uvproj', '.ewp')) or marker in ('platformio.ini', '.cproject') or marker == 'configurations.xml' and path.parent.name == 'nbproject':
             found.add(folder)
         elif marker == 'makefile' and re.search(r'C_DEFS|-mcpu=|^\s*MCU\s*[:?]?=|-D\s*STM32|-mmcu=', read(root / name, 200000), re.M):
             found.add(folder)
@@ -421,8 +486,17 @@ class CHostProvider:
         files = walk(root)
         sources = [f for f in files if f.lower().endswith(SOURCE_EXT)]
         texts = [read(root / f, 200000)[:20000] for f in (sources + [f for f in files if f.lower().endswith(HEADER_EXT)])[:600]]
-        family = detect_family(texts, files)
+        projects_found = [p for p in read_projects(root, files) if not is_vendor(p.file)]
+        compiler = next((p.compiler for p in projects_found if p.compiler), '')
+        dialect = cpp_dialects.detect(texts, compiler)
+        family = detect_family(texts, files, projects_found, dialect, '\n'.join(
+            read(root / f, 200000) for f in files if not is_vendor(f) and (PurePosixPath(f).name.lower() in ('makefile', 'cmakelists.txt', 'platformio.ini') or f.endswith(('.mk', '.cmake')))))
+        if dialect == 'armcc' and family != 'cortex-m':
+            dialect = ''
+        ide_defines, ide_folders = ide_settings(projects_found)
         project_dirs, vendor_dirs = include_dirs(files, texts)
+        project_dirs, vendor_dirs = ([d for d in ide_folders if d in dirs] + [d for d in dirs if d not in ide_folders] for dirs in (project_dirs, vendor_dirs))
+        ide = projects_found[0] if projects_found else None
         testable = [f for f in sources if not is_vendor(f) and not is_test_path(f) and not NOT_TESTED.match(PurePosixPath(f).name)
                     and (module_symbols(read(root / f, 300000)) or re.search(r'\bISR\s*\(|_IRQHandler\s*\(', read(root / f, 300000)))]
         build = [kind for kind, test in (('CMake', lambda f: PurePosixPath(f).name == 'CMakeLists.txt'), ('Make', lambda f: PurePosixPath(f).name.lower() == 'makefile'),
@@ -430,23 +504,27 @@ class CHostProvider:
                                           ('STM32CubeMX', lambda f: f.endswith('.ioc')), ('Arduino', lambda f: f.endswith('.ino')),
                                           ('Keil', lambda f: f.endswith(('.uvprojx', '.uvproj'))), ('IAR', lambda f: f.endswith('.ewp')))
                  if any(test(f) for f in files if not is_vendor(f))]
+        build += [t for t in dict.fromkeys(p.tool for p in projects_found) if t not in build and t not in ('VS Code', 'compile_commands.json')]
         config = {'component_root': component, 'family': family, 'c_std': 'gnu11', 'cxx_std': 'gnu++17',
-                  'include_dirs': project_dirs, 'vendor_include_dirs': vendor_dirs, 'defines': detect_defines(root, files, family),
+                  'include_dirs': project_dirs, 'vendor_include_dirs': vendor_dirs, 'defines': list(dict.fromkeys(ide_defines + detect_defines(root, files, family)))[:200],
                   'test_timeout': 10, 'memory_check': True,
-                  # Microcontroller code is built with 4-byte int, long and pointers (an AVR's int has 2 bytes, which
-                  # no host build reproduces; its long has 4, so 32 is still the closer choice).
-                  'word_size': 64 if family == 'generic' else 32}
+                  'word_size': cpp_chips.CHIPS[family].word_size, 'dialect': dialect,
+                  **cpp_chips.build_settings(family, 32, ide.char if ide else '', ide.enums if ide else '')}
+        if family == 'arduino':
+            # Uno, Mega and other AVR boards: int has 2 bytes. ESP32 and ARM boards: 4.
+            config['int_bytes'] = 2 if any(d.startswith('__AVR_') for d in config['defines']) else 4
         existing = [f for f in files if is_test_path(f) and f.lower().endswith(SOURCE_EXT)]
         projects = firmware_roots(root, files)
         return {'component_root': component, 'language': 'c' if not any(f.lower().endswith(('.cpp', '.cc', '.cxx')) for f in testable) else 'c/c++',
                 'family': family, 'build_systems': build, 'recommended_config': config, 'execution_mode': 'docker',
                 'source_files': len(sources), 'testable_modules': len(testable), 'vendor_files': sum(is_vendor(f) for f in sources),
                 'test_files': len(existing), 'project_name': root.resolve().name, 'firmware_projects': projects[:100],
+                'chip': ide.chip if ide else '', 'chip_family': cpp_chips.CHIPS[family].label, 'compiler_dialect': dialect,
                 'limits': ['Firmware logic is built and run on this computer (x86) in a sandbox, not on the microcontroller',
                            'Hardware calls are replaced by automatic fakes and registers by ordinary memory; timing, interrupts '
                            'firing on their own and real peripheral behaviour are not simulated',
-                           'Integer sizes: 32-bit builds (the default for microcontrollers) give int, long and pointers 4 bytes like '
-                           'the chip; on 8-bit AVR chips int has 2 bytes, which a host build cannot reproduce']
+                           'Microcontroller code is built with 4-byte long and pointers and the chip compiler\'s own rule for plain char']
+                + cpp_chips.limits(family, config['int_bytes'])
                 + ([f'This folder holds {len(projects)} separate firmware projects; each file is built with the chip settings and '
                     'headers of its own project'] if projects else [])}
 
@@ -468,6 +546,8 @@ class CHostProvider:
         config = parsed.model_dump()
         if config['word_size'] not in (32, 64):
             raise ProviderError('Word size must be 32 (like a 32-bit microcontroller) or 64.')
+        if config['plain_char'] not in ('signed', 'unsigned') or config['int_bytes'] not in (2, 4) or not re.fullmatch(r'[a-z0-9-]*', config['dialect']):
+            raise ProviderError('Plain char must be signed or unsigned, and int 2 or 4 bytes.')
         if config['family'] not in FAMILIES:
             raise ProviderError('Unknown hardware family. Use one of: ' + ', '.join(FAMILIES))
         if not re.fullmatch(r'(gnu|c)(89|90|99|11|17|18|2x|23)', config['c_std']) or not re.fullmatch(r'(gnu|c)\+\+(98|03|11|14|17|20|2a|23)', config['cxx_std']):
@@ -518,10 +598,18 @@ class CHostProvider:
                             'include_dirs': settings['include_dirs'], 'vendor_include_dirs': settings['vendor_include_dirs']}
                 units.append(unit)
             extra = {**extra, 'units': units}
+        states = manifest.get('modules') or {}
+        if extra.get('units'):
+            # Chip names whose vendor header is missing, as worked out for each file during preparation.
+            extra = {**extra, 'units': [{**u, 'declarations': states[u['module']]['declarations']} if states.get(u['module'], {}).get('declarations') else u for u in extra['units']]}
+        chip = cpp_chips.CHIPS[config['family']]
         return {'action': action, 'root': root, 'family': config['family'], 'c_std': config['c_std'], 'cxx_std': config['cxx_std'],
                 'include_dirs': config['include_dirs'], 'vendor_include_dirs': config['vendor_include_dirs'], 'defines': config['defines'] + manifest.get('extra_defines', []),
                 'shim_files': manifest.get('shim_files', {}), 'test_timeout': config['test_timeout'],
-                'memory_check': config['memory_check'], 'word_size': config.get('word_size', 64), 'workers': WORKERS, **extra}
+                'memory_check': config['memory_check'], 'word_size': config.get('word_size', 64), 'workers': WORKERS,
+                'plain_char': config.get('plain_char', 'signed'), 'short_enums': config.get('short_enums', False), 'align8': chip.align8,
+                'low_registers': chip.low_registers or bool(config.get('dialect')) and config['family'] == 'generic', 'dialect': config.get('dialect', ''),
+                'int_bytes': config.get('int_bytes', 4), **extra}
 
     def _run(self, snapshot, job, seconds, limit=8_000_000):
         """Run the harness once in a fresh, network-less container; returns its JSON result."""
@@ -529,9 +617,12 @@ class CHostProvider:
         marker = 'TRACEFOLD-CPP-' + uuid4().hex + ':'
         with tempfile.TemporaryDirectory(prefix='tracefold-cpp-') as temporary:
             control = Path(temporary)
-            (control / 'job.json').write_text(json.dumps(job), encoding='utf-8')
-            (control / 'cpp_harness.py').write_bytes(HARNESS.read_bytes())
-            archive = source_archive(snapshot)
+            component = job.get('root', '/source').removeprefix('/source').strip('/') or '.'
+            copy = {'component_root': component, 'dialect': job.get('dialect', '')}
+            archive = source_archive(snapshot, copy)
+            (control / 'job.json').write_text(json.dumps(self._as_built(job, source_notes(snapshot, copy))), encoding='utf-8')
+            for path in HARNESS_FILES:
+                (control / path.name).write_bytes(path.read_bytes())
             harness = ['python3', '/control/cpp_harness.py', marker, '/control/job.json']
             if archive:
                 # The project travels as one archive unpacked into memory: header lookups on a folder shared from the host
@@ -557,14 +648,38 @@ class CHostProvider:
             raise ProviderError(result['error'][:4000])
         return result
 
+    @staticmethod
+    def _as_built(job, notes):
+        """The job for the copy that is built: fixed addresses, words of the vendor's compiler, and planted bugs in plain C."""
+        dialect = notes.get('dialect') or ''
+        words = cpp_dialects.prelude(dialect, job.get('family', 'generic'))
+        if notes.get('defines'):
+            words += '\n'.join(notes['defines']) + '\n'
+        shims = {**({'tf_dialect.h': words} if words else {}), **(job.get('shim_files') or {})}
+        job = {**job, 'placed': notes.get('placed') or {}, 'shim_files': shims}
+        if job.get('mutants') and (dialect or notes.get('rewritten')):
+            job['mutants'] = [{**m, 'content': cpp_dialects.normalize(m['content'], dialect, known=cpp_dialects.constants([m['content']]))} for m in job['mutants']]
+        return job
+
     # ------------------------------------------------------------ preparation
+
+    def _probe(self, snapshot, config, environment, modules, deadline):
+        """Check files in groups, so a project of any size is covered; files the time did not reach are left out of the answer."""
+        units = []
+        for start in range(0, len(modules), 60):
+            left = int(deadline - monotonic())
+            if start and left < 30:
+                break
+            job = self._job(config, environment, 'probe', units=[{'module': m} for m in modules[start:start + 60]])
+            units += self._run(snapshot, job, seconds=max(60, left))['units']
+        return units
 
     def prepare(self, snapshot, config, policy):
         """Check that each module builds on the host and record its automatic fakes. Missing SDK headers get stand-ins."""
         from .cpp_generation import catalog
         started = monotonic()
         image = self._image()
-        modules = [m['id'] for m in catalog(snapshot, config).values()][:80]
+        modules = [m['id'] for m in catalog(snapshot, config).values()]
         from .cpp_standins import CMSIS_OS, EMPTY_TYPES, ESP_IDF, FREERTOS, NEWLIB_ANSI, STM32_HAL, chip_guard_choice, rtos_or_sdk, standin
         shim_files, status, log, extra_defines = {}, {}, [], []
         root = snapshot.path / config['component_root']
@@ -590,8 +705,7 @@ class CHostProvider:
                 break
             report('prepare', f'Checking that {len(pending)} firmware file(s) build on this computer…' if round_number == 0
                    else f'Adding stand-ins for {len(pending)} file(s) that need headers missing from the project…')
-            result = self._run(snapshot, self._job(config, environment, 'probe', units=[{'module': m} for m in pending]),
-                               seconds=max(60, policy.prepare_seconds - int(monotonic() - started)))
+            result = {'units': self._probe(snapshot, config, environment, pending, started + policy.prepare_seconds)}
             added, retry = False, []
             for unit in result['units']:
                 status[unit['module']] = unit
@@ -642,18 +756,23 @@ class CHostProvider:
             extra = stub_headers(snapshot, config, {m: status[m] for m in broken}, shim_files, policy)
             if extra:
                 shim_files.update(extra)
-                result = self._run(snapshot, self._job(config, environment, 'probe', units=[{'module': m} for m in broken]),
-                                   seconds=max(60, policy.prepare_seconds - int(monotonic() - started)))
-                for unit in result['units']:
+                for unit in self._probe(snapshot, config, environment, broken, started + policy.prepare_seconds):
                     status[unit['module']] = unit
         ready = [m for m in modules if status.get(m, {}).get('ok')]
+        unchecked = [m for m in modules if m not in status]
+        if unchecked:
+            log.append(f'{len(unchecked)} file(s) were not checked because the preparation time ran out.')
+        guessed = [m for m in ready if status[m].get('declarations')]
+        if guessed:
+            log.append(f'{len(guessed)} file(s) use chip names whose vendor header is not in the project; they were declared from how the code uses them.')
         if modules and not ready:
             first = next(iter(status.values()), {})
             raise ProviderError('None of the firmware files could be built on this computer. First problem:\n' + (first.get('log') or '')[-3000:])
-        manifest = {'suite_execution_version': 1, 'image': IMAGE, 'harness_sha256': hashlib.sha256(HARNESS.read_bytes()).hexdigest(),
+        manifest = {'suite_execution_version': 1, 'image': IMAGE, 'harness_sha256': hashlib.sha256(b''.join(f.read_bytes() for f in HARNESS_FILES)).hexdigest(),
                     'shim_files': shim_files, 'extra_defines': extra_defines, 'family': config['family'], 'firmware_roots': roots,
                     'modules': {m: {'ok': bool(status.get(m, {}).get('ok')), 'fakes': status.get(m, {}).get('fakes', {}),
                                     'fakes_header': status.get(m, {}).get('fakes_header', '')[:20000],
+                                    'declarations': status.get(m, {}).get('declarations', '')[:60000] if status.get(m, {}).get('ok') else '',
                                     'problem': '' if status.get(m, {}).get('ok') else (status.get(m, {}).get('log') or 'not checked')[-2500:]}
                                 for m in modules},
                     'packages': ['Unity', 'GoogleTest', 'FFF', 'AddressSanitizer', 'UndefinedBehaviorSanitizer', 'gcov', 'cppcheck']}
@@ -671,16 +790,17 @@ class CHostProvider:
         roots = firmware_roots(root, files)
         if not roots:
             return {}
-        everywhere = set(detect_defines(root, files, config['family']))
+        everywhere = set(detect_defines(root, files, config['family'])) | set(ide_settings(read_projects(root, files))[0])
         own_choice = [d for d in config['defines'] if d not in everywhere]  # added by the person, so used everywhere
 
         def inside(folder, project):
             return folder == project or folder.startswith(project + '/')
 
-        settings = {}
+        settings, ide = {}, read_projects(root, files)
         for project in roots:
             local = [f[len(project) + 1:] for f in files if f.startswith(project + '/')]
-            defines = list(dict.fromkeys(detect_defines(root / project, local, config['family']) + own_choice))
+            ide_defines, _ = ide_settings(settings_for(project, ide))
+            defines = list(dict.fromkeys(ide_defines + detect_defines(root / project, local, config['family']) + own_choice))
             pick = lambda dirs: ([d for d in dirs if inside(d, project)] + [d for d in dirs if not any(inside(d, r) for r in roots)])
             settings[project] = {'defines': defines[:150], 'include_dirs': pick(config['include_dirs']), 'vendor_include_dirs': pick(config['vendor_include_dirs'])}
         return settings
@@ -835,6 +955,11 @@ class CHostProvider:
             static = analysis.get('findings', [])
         except ProviderError:
             static = []
+        for unit in output.get('units', []):
+            for item in (unit.get('chip_numbers') or {}).get('different', []):
+                static.insert(0, {'path': unit['module'], 'line': 0, 'severity': 'error', 'id': 'chipNumberSize',
+                                  'message': f'{item["test"].rpartition("::")[2]} passes on a PC but not with the 2-byte int of this chip ({item["detail"]}). A calculation probably '
+                                             'overflows there: check for a multiplication, shift or sum that needs a cast to uint32_t.'})
         all_tests = existing['tests'] + tests
         statuses = ['passed', 'failed', 'error', 'skipped', 'xfailed', 'xpassed', 'not_run']
         groups = {label: {'total': sum(t.get('origin') == label for t in all_tests), **{s: sum(t.get('origin') == label and t['status'] == s for t in all_tests) for s in statuses}}

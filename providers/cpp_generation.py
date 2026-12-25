@@ -499,7 +499,18 @@ STRENGTHEN_INSTRUCTION = (
 
 
 def _family(config):
-    return FAMILY_NOTES.get(config['family'], FAMILY_NOTES['generic'])
+    from .cpp_chips import CHIPS
+    return CHIPS[config['family']].note or FAMILY_NOTES.get(config['family'], FAMILY_NOTES['generic'])
+
+
+def _host(config):
+    """How numbers behave in the build the tests run in, so expected values are written for it."""
+    size = 4 if config.get('word_size', 64) == 32 else 8
+    text = f'x86 Linux, gcc; int has 4 bytes, long and pointers {size}; plain char is {config.get("plain_char", "signed")}'
+    if config.get('int_bytes', 4) == 2:
+        text += ('. The same tests run a second time with 2-byte int, as on the chip: write constants above 32767 with UL or L and do arithmetic for expected values '
+                 'in uint32_t, so only the firmware can overflow')
+    return text
 
 
 def _messages(snapshot, config, environment, module, intent):
@@ -512,7 +523,9 @@ def _messages(snapshot, config, environment, module, intent):
     payload = {'intent': intent, 'module': {'path': module['id'], 'source': source[:120000]},
                'headers': headers, 'fakes_header': state.get('fakes_header') or 'no outside calls',
                'hardware': _family(config), 'boundary_checklist': boundaries(source, context=documented), 'documented_rules': documented_rules(documented),
-               'host': 'x86-64 Linux, gcc; int is 32-bit, long and pointers are 64-bit'}
+               'host': _host(config)}
+    if state.get('declarations'):
+        payload['vendor_names'] = state['declarations'][:20000]  # registers and constants declared in place of a missing vendor header; tests may use them
     return [{'role': 'system', 'content': SYSTEM_PROMPT + style}, {'role': 'user', 'content': json.dumps(payload)}]
 
 

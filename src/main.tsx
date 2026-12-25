@@ -179,7 +179,7 @@ function App() {
   // Project pages carry their own header (name, actions, tabs); the generic page title is kept only for screen readers.
   const projectPage = !invalidRoute && ['project','runs','execution','tests','generated','ai-review','history','test-session','report'].includes(page)
   const title = (page === 'tests'||page === 'generated') ? 'Tests' : page === 'execution' ? (focusRunId==='generate'?'Review tests':focusRunId?'Run results':'Test setup') : page === 'testing' ? 'Focused file testing' : page === 'test-session' ? 'Test suite and evidence' : page === 'connect' ? 'Add a project' :
-    page === 'history' ? 'Saved code reviews' : page === 'ai-review' ? 'Pull request review' : page === 'project' ? 'Project' : page === 'runs' ? 'Run history' : page === 'requirements' ? 'Requirements' : page === 'report' ? 'AI review report' : 'Projects'
+    page === 'history' ? 'Saved code reviews' : page === 'ai-review' ? 'Pull request review' : page === 'project' ? 'Project' : page === 'runs' ? 'Run history' : page === 'requirements' ? 'System file' : page === 'report' ? 'AI review report' : 'Projects'
 
   return <>
     <a className="skip-link" href="#main-content" onClick={event => { event.preventDefault(); document.getElementById("main-content")?.focus() }}>Skip to content</a>

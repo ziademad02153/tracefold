@@ -63,12 +63,12 @@ export function Requirements({repo}:{repo:string}){
     {error&&<div className="error" role="alert"><ErrorNotice message={error}/></div>}
     {busy&&<p className="progress" role="status">{busy}…</p>}
     <section className="surface">
-      <div className="section-heading"><div><p className="eyebrow">Requirements</p><h2>What the product must do</h2></div>
+      <div className="section-heading"><div><p className="eyebrow">System file</p><h2>What the product must do</h2></div>
         <div><input ref={input} id="requirements-file" type="file" className="visually-hidden" accept=".docx,.pdf,.xlsx,.txt,.md,.csv" disabled={!!busy} onChange={e=>void upload(e.target.files)}/>
           <label htmlFor="requirements-file" className={'button primary-cta'+(busy?' disabled':'')} aria-disabled={!!busy}>Upload a document</label></div></div>
-      <p>Upload the specification of this product (Word, PDF, Excel or text). Tracefold reads it on this computer and lists the rules it finds. You decide which rules count; then each rule shows whether approved tests check it and whether they pass.</p>
+      <p>Upload the system file of this product (Word, PDF, Excel or text). Tracefold reads it on this computer and lists the rules it finds. You decide which rules count; then each rule shows whether approved tests check it and whether they pass.</p>
       {loading&&!documents.length&&<p role="status">Loading…</p>}
-      {!loading&&!documents.length&&<div className="empty-state"><p>No requirement documents yet. Rules with identifiers such as REQ-12 or SRS-3.1 are found exactly; without identifiers, sentences with “shall”, “must” or “يجب” are suggested as rules.</p></div>}
+      {!loading&&!documents.length&&<div className="empty-state"><p>No system file yet. Rules with identifiers such as REQ-12 or SRS-3.1 are found exactly; without identifiers, sentences with “shall”, “must” or “يجب” are suggested as rules.</p></div>}
       {documents.map(doc=>{const rules=rulesOf(doc),c=counts(rules),dirty=!!drafts[doc.id];return <article className="environment-row requirement-doc" key={doc.id}>
         <div><h3>{doc.name}</h3><p>{doc.kind} · {rules.length} rule{rules.length===1?'':'s'} found from {doc.found_by} · uploaded {timeLabel(doc.uploaded_at)}{doc.reviewed_at?' · reviewed '+timeLabel(doc.reviewed_at):' · not reviewed yet'}</p>
           <p className="muted">{c.accepted} accepted · {c.rejected} rejected · {c.proposed} waiting for your decision</p></div>
