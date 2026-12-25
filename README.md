@@ -142,7 +142,7 @@ npm ci
 npm start
 ```
 
-The workspace opens in your browser. On first launch, click **Try a demo project**. It tests a small oven controller with one hidden bug, so you see the whole journey in about two minutes. To test your own code, click **Add project** and choose a GitHub repository or a folder on your computer.
+The workspace opens in your browser. Click **Add project** and choose a GitHub repository or a folder on your computer.
 
 | Setting | Default |
 |---|---|
@@ -165,7 +165,7 @@ Models can be changed in the app under **Advanced → AI models**. All settings 
 | Shared lifecycle: approval, runs, background jobs | [`execution_core/`](execution_core) |
 | Python provider: environments, generation, quality checks, mutation | [`providers/`](providers) |
 | C/C++ firmware provider and its Docker harness | [`providers/cpp_*.py`](providers), [`runner/cpp/`](runner/cpp) |
-| Demo project | [`examples/demo-oven/`](examples/demo-oven) |
+| Sample project | [`examples/demo-oven/`](examples/demo-oven) |
 
 Each test run uses an isolated virtual environment with no credentials passed in. Approved suites are locked by SHA-256 hash, so nothing runs unless a person approved it. More detail: [architecture](docs/architecture/overview.md).
 

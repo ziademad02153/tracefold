@@ -18,7 +18,7 @@ The root [README](../README.md) explains what Tracefold is and how to use it. Th
 | `app.py`, `execution_api.py` | FastAPI application and HTTP endpoints |
 | `execution_core/` | Provider-neutral lifecycle: profiles, approval, runs, background jobs |
 | `providers/` | Language providers (Python today; embedded next) |
-| `examples/demo-oven/` | Small demo project used by the in-app walkthrough |
+| `examples/demo-oven/` | Small sample project with one deliberate bug; add it as a folder to try Tracefold |
 | `tests/` | Backend regressions (`tests/ui/` holds the browser checks) |
 | `docs/images/` | README screenshots and diagrams |
 

@@ -1,4 +1,4 @@
-import {Welcome,startDemo} from './Welcome'
+import {Welcome} from './Welcome'
 import {ServerStatus} from './ServerStatus'
 import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -196,7 +196,6 @@ function App() {
       {page==='projects'&&projectNotice&&<p className="notice" role="status">{projectNotice}</p>}
       {loading && <p role="status">Loading…</p>}
       {!loading && !error && (page === '' || page === 'projects' ) && repos.length === 0 && <Welcome/>}
-      {!loading && !error && (page === '' || page === 'projects' ) && repos.length > 0 && !repos.some(r=>r.name==='local/demo-oven') && <p className="field-help">New here? <button className="link-button" onClick={()=>void startDemo()}>Try the demo project</button> to see a full test run in a few minutes.</p>}
       {page === 'connect' && !invalidRoute && <form className="surface" onSubmit={event => {
         event.preventDefault()
         void mutate(async () => {

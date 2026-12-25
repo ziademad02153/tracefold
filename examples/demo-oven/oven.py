@@ -1,4 +1,4 @@
-"""Demo oven controller used by Tracefold's "Try a demo project".
+"""Sample oven controller for trying Tracefold.
 
 Rules:
 - The target temperature must be between 50 and 250 °C, otherwise ValueError.

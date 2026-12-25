@@ -84,16 +84,6 @@ export function ProjectHome({repo}:{repo:string}){
     void load();return()=>{active=false}
   },[repo,version])
 
-  // The demo launcher asks for an automatic start, so a first-time user sees the whole journey without extra clicks.
-  useEffect(()=>{
-    if(loading)return
-    let requested=null
-    try{requested=sessionStorage.getItem('tracefold:autostart')}catch{/* unavailable */}
-    if(requested!==repo)return
-    try{sessionStorage.removeItem('tracefold:autostart')}catch{/* unavailable */}
-    if(!profile&&!job&&!drafts.length)void handleAutoPipeline()
-  },[loading,repo])
-
   const encoded=encodeURIComponent(repo)
   const latestRun=profile?.runs.at(-1)
   const firmware=profile?.provider_id==='c-host'

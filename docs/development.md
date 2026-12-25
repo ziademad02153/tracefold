@@ -76,7 +76,7 @@ Eight tests depend on Docker readiness. Start Docker and build the bootstrap bef
 - Existing installations with root tracefold.db or .tracefold/snapshots retain those legacy locations until explicitly migrated, so an update cannot silently replace saved work with an empty database. Stop the backend before moving the database and snapshots together, verify integrity, then restart. Do not delete snapshots referenced by reports.
 - The local E:\Tracefold checkout was migrated to E:\Tracefold-data. Its reviewed database and 93 snapshot files retained their hashes. Temporary UI review output was archived under E:\Tracefold-data\review-output rather than included in source. Historical validation records describe their original artifact locations.
 - .venv/, node_modules/, dist/, Python bytecode and Docker images are dependencies/build caches, not imported project source. Editor settings hide generated folders without deleting required libraries.
-- README screenshots and diagrams live in docs/images/. Screenshots use the bundled demo project only, never company code.
+- README screenshots and diagrams live in docs/images/. Screenshots use the bundled sample project only, never company code.
 
 ## Documentation changes
 

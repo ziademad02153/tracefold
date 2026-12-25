@@ -1,17 +1,5 @@
-import {useState} from 'react'
-import {api} from './api'
-import {ErrorNotice} from './ErrorNotice'
-
-/** Adds the bundled demo project and opens it; the project page starts generating automatically. */
-export async function startDemo(){
-  const project=await api<{name:string}>('projects/demo',{},'POST')
-  try{sessionStorage.setItem('tracefold:autostart',project.name)}catch{/* storage unavailable: the user clicks Start */}
-  location.hash='#project/'+encodeURIComponent(project.name)
-}
-
-/** First visit: what Tracefold does, in three steps, and the two ways to begin. */
+/** First visit: what Tracefold does, in three steps. */
 export function Welcome(){
-  const [busy,setBusy]=useState(false),[error,setError]=useState('')
   return <section className="surface welcome">
     <p className="eyebrow">Welcome to Tracefold</p>
     <h2>Find out what works in your project, and what is broken</h2>
@@ -23,9 +11,6 @@ export function Welcome(){
     </ol>
     <div className="action-group" style={{display:'flex',gap:'10px',flexWrap:'wrap'}}>
       <a className="button primary-cta" href="#connect">Add your project</a>
-      <button className="button secondary" disabled={busy} onClick={()=>{setBusy(true);setError('');void startDemo().catch(e=>{setError(e instanceof Error?e.message:String(e));setBusy(false)})}}>{busy?'Opening the demo…':'Try the demo project first'}</button>
     </div>
-    <p className="field-help" style={{marginTop:'10px'}}>The demo is a small oven controller with one hidden bug. It takes a few minutes and shows the whole journey.</p>
-    <ErrorNotice message={error}/>
   </section>
 }
