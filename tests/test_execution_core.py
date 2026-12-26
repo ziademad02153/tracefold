@@ -143,7 +143,7 @@ class CoreTests(unittest.TestCase):
             reconcile({'collected':{'not-a-json-array'}},Policy())
 
     def test_core_and_http_adapter_do_not_import_runtime_implementations(self):
-        forbidden={'providers','test_runner','workbench','pytest','symtable','ai_review'}
+        forbidden={'providers','pytest','symtable','ai_review'}
         for path in [*Path('execution_core').glob('*.py'),Path('execution_api.py')]:
             tree=ast.parse(path.read_text())
             for node in ast.walk(tree):

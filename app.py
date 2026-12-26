@@ -16,25 +16,7 @@ from pydantic import BaseModel
 from sqlalchemy import JSON, Column, MetaData, String, Table, create_engine, select, update, func
 from sqlalchemy.exc import IntegrityError
 
-REPOSITORIES = {
-    "tracefold-demo/retry-service": {
-        "name": "tracefold-demo/retry-service",
-        "description": "Python service with retry policy checks",
-    },
-}
-PULL_REQUESTS = {
-    "tracefold-demo/retry-service": [{
-        "number": 14,
-        "title": "Update retry limit",
-        "base": "2b110be17c6400d8c46c52396a1c99b8e1381150",
-        "head": "823a2c86efa2b76c87c3d12d1d674adbbfc61d8a",
-        "diff": "--- a/retry.py\n+++ b/retry.py\n@@ -1,2 +1,2 @@\n def retry_limit(requested):\n-    return min(requested, 3)\n+    return max(requested, 3)",
-        "checks": [
-            {"version": "Baseline", "status": "Passed", "log": "test_caps_retries: expected 3, got 3"},
-            {"version": "Proposed change", "status": "Failed", "log": "test_caps_retries: expected 3, got 5"},
-        ],
-    }],
-}
+REPOSITORIES = {}
 
 root = Path(__file__).resolve().parent
 from runtime_paths import runtime_directory, snapshot_directory
@@ -208,11 +190,6 @@ def pull_summary(pull):
             "base": pull["base"]["sha"], "head": pull["head"]["sha"]}
 
 
-@app.get("/api/repositories")
-def repositories():
-    return list(REPOSITORIES.values())
-
-
 @app.get("/api/projects")
 def list_projects():
     with engine.connect() as connection:
@@ -242,10 +219,7 @@ def list_pulls(repo: str):
     connected(repo)
     if repo.startswith("local/"):
         return []
-    if repo not in PULL_REQUESTS:
-        return [pull_summary(pull) for pull in github(repo + "/pulls?state=all&sort=updated&per_page=30")]
-    return [{key: pull[key] for key in ("number", "title", "base", "head")}
-            for pull in PULL_REQUESTS[repo]]
+    return [pull_summary(pull) for pull in github(repo + "/pulls?state=all&sort=updated&per_page=30")]
 
 
 @app.get("/api/reports")
@@ -264,25 +238,13 @@ def create_report(request: CreateReport):
     report_id = uuid4().hex
     if request.number < 1:
         raise HTTPException(422, "Enter a positive pull request number.")
-    if request.repo in PULL_REQUESTS:
-        pull = next((item for item in PULL_REQUESTS[request.repo] if item["number"] == request.number), None)
-        if pull is None:
-            raise HTTPException(404, "Pull request was not found.")
-        snapshot = {**pull, "source": "GitHub demo fixture"}
-    else:
-        path = f"{request.repo}/pulls/{request.number}"
-        summary = pull_summary(github(path))
-        # Resolve the PR merge base, then request a diff between immutable revisions.
-        comparison = github(f"{request.repo}/compare/{summary['base']}...{summary['head']}")
-        diff_base = comparison["merge_base_commit"]["sha"]
-        diff = github(
-            f"{request.repo}/compare/{diff_base}...{summary['head']}",
-            "application/vnd.github.diff",
-        )
-        snapshot = {
-            **summary, "target_base": summary["base"], "base": diff_base,
-            "diff": diff, "checks": [], "source": "GitHub public repository",
-        }
+    path = f"{request.repo}/pulls/{request.number}"
+    summary = pull_summary(github(path))
+    # Resolve the PR merge base, then request a diff between immutable revisions.
+    comparison = github(f"{request.repo}/compare/{summary['base']}...{summary['head']}")
+    diff_base = comparison["merge_base_commit"]["sha"]
+    diff = github(f"{request.repo}/compare/{diff_base}...{summary['head']}", "application/vnd.github.diff")
+    snapshot = {**summary, "target_base": summary["base"], "base": diff_base, "diff": diff, "source": "GitHub public repository"}
     with engine.begin() as connection:
         connection.execute(reports.insert().values(id=report_id, repo=request.repo, snapshot=snapshot))
     return {"id": report_id, "repo": request.repo, **snapshot}
@@ -346,11 +308,9 @@ def review_report(report_id: str):
     return get_report(report_id)
 
 
-from workbench import create_router
 import model_settings
 
 model_settings.configure(data_root)
-app.include_router(create_router(engine, github, connected))
 
 
 class ModelSelection(BaseModel):

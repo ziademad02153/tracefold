@@ -17,7 +17,7 @@ The root [README](../README.md) explains what Tracefold is and how to use it. Th
 | `src/` | React + TypeScript web interface |
 | `app.py`, `execution_api.py` | FastAPI application and HTTP endpoints |
 | `execution_core/` | Provider-neutral lifecycle: profiles, approval, runs, background jobs |
-| `providers/` | Language providers (Python today; embedded next) |
+| `providers/` | Language providers (Python and C/C++ firmware) |
 | `examples/demo-oven/` | Small sample project with one deliberate bug; add it as a folder to try Tracefold |
 | `tests/` | Backend regressions (`tests/ui/` holds the browser checks) |
 | `docs/images/` | README screenshots and diagrams |

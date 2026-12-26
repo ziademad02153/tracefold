@@ -3,7 +3,6 @@
 The harness tests build and run real code in the tracefold-cpp image and are skipped when Docker or the image is missing.
 """
 import shutil
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,6 +13,7 @@ from providers import cpp_mutation as mut
 from providers import cpp_repository
 from providers.cpp_harness import declared_prototypes, drop_name  # noqa: F401  (import check of the harness module)
 from providers.cpp_repository import CHostProvider, detect_family, is_test_path, is_vendor
+from tests import image_ready
 
 UNITY_FILE = '''/* tracefold-module: src/heater.c */
 #include "unity.h"
@@ -276,10 +276,7 @@ class HarnessPrototypeTests(unittest.TestCase):
 
 
 def image_available():
-    try:
-        return subprocess.run(['docker', 'image', 'inspect', 'tracefold-cpp:3'], capture_output=True, timeout=20).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+    return image_ready('tracefold-cpp:3')
 
 
 @unittest.skipUnless(image_available(), 'Docker image tracefold-cpp:3 is not available')

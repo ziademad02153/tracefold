@@ -5,7 +5,6 @@ import { createRoot } from 'react-dom/client'
 import './style.css'
 import './theme.css'
 import { api } from './api'
-import { Workbench } from './Workbench'
 import type { ExecutionActivity } from './executionTypes'
 import { RepositoryExecution } from './RepositoryExecution'
 import { PythonEnvironmentForm, pythonDefaults } from './providers/PythonEnvironmentForm'
@@ -16,7 +15,6 @@ const providerViews = {'python-pytest': {label:'Python / pytest', Editor:PythonE
 import { ProjectHome, ProjectNavigation } from './ProjectHome'
 import { ProjectRuns } from './ProjectRuns'
 import { Requirements } from './Requirements'
-import {ProjectGeneratedTests} from './ProjectGeneratedTests'
 import {StatusBadge} from './executionUi'
 import {ProjectActions} from './ProjectActions'
 import {downloadText} from './download'
@@ -28,7 +26,7 @@ type AIReview = {status:'running'|'completed'|'failed'; error?:string; result?:{
   model:string; completed_at:string; seconds:number; scope:string;
   findings:{file:string;line:number;title:string;explanation:string;suggestion:string}[]
 }}
-type Report = Pull & {id:string; repo:string; diff:string; ai_review?:AIReview; source:string; checks:{version:string; status:string; log:string}[]}
+type Report = Pull & {id:string; repo:string; diff:string; ai_review?:AIReview; source:string}
 
 
 function App() {
@@ -47,15 +45,14 @@ function App() {
   const [projectSearch,setProjectSearch]=useState('')
   const [reviewing,setReviewing] = useState(false)
   const [rawPage, id='', focusRunId='', focusSuiteId=''] = hash.split('/')
-  const aliases:Record<string,string> = {'results':'runs','repository-tests':'tests','pulls':'ai-review'}
-  const page = rawPage === '' ? 'projects' : aliases[rawPage] || rawPage
+  const page = rawPage || 'projects'
   let project = ''
-  let invalidRoute = !['projects','connect','project','history','report','testing','generated','test-session','ai-review','runs','tests','execution','requirements'].includes(page)
-  if (page === 'project' || page === 'history' || page === 'testing' || page === 'generated' || page === 'ai-review' || page === 'runs' || page === 'tests' || page === 'requirements') {
+  let invalidRoute = !['projects','connect','project','report','ai-review','runs','tests','execution','requirements'].includes(page)
+  if (['project','ai-review','runs','tests','requirements'].includes(page)) {
     try { project = decodeURIComponent(id) } catch { invalidRoute = true }
     if (!project) invalidRoute = true
   }
-  if ((page === 'report' || page === 'test-session' || page === 'execution') && !id) invalidRoute = true
+  if ((page === 'report' || page === 'execution') && !id) invalidRoute = true
   const heading = useRef<HTMLHeadingElement>(null)
   const [refreshVersion,setRefreshVersion] = useState(0)
   const [pullError,setPullError] = useState('')
@@ -85,9 +82,6 @@ function App() {
         if (page === 'report') {
           const data = await api<Report>('reports/' + encodeURIComponent(id))
           if (active) setReport(data)
-        } else if (page === 'history') {
-          const data = await api<Saved[]>('reports?' + repoPath)
-          if (active) setSaved(data)
         } else if (page === 'ai-review') {
           const results = await Promise.allSettled([
             api<Pull[]>('pulls?' + repoPath),api<Saved[]>('reports?' + repoPath),
@@ -177,9 +171,9 @@ function App() {
 
   const projectLink = (repo:string) => '#project/' + encodeURIComponent(repo)
   // Project pages carry their own header (name, actions, tabs); the generic page title is kept only for screen readers.
-  const projectPage = !invalidRoute && ['project','runs','execution','tests','generated','ai-review','history','test-session','report'].includes(page)
-  const title = (page === 'tests'||page === 'generated') ? 'Tests' : page === 'execution' ? (focusRunId==='generate'?'Review tests':focusRunId?'Run results':'Test setup') : page === 'testing' ? 'Focused file testing' : page === 'test-session' ? 'Test suite and evidence' : page === 'connect' ? 'Add a project' :
-    page === 'history' ? 'Saved code reviews' : page === 'ai-review' ? 'Pull request review' : page === 'project' ? 'Project' : page === 'runs' ? 'Run history' : page === 'requirements' ? 'System file' : page === 'report' ? 'AI review report' : 'Projects'
+  const projectPage = !invalidRoute && ['project','runs','execution','tests','ai-review','report'].includes(page)
+  const title = page === 'tests' ? 'Tests' : page === 'execution' ? (focusRunId==='generate'?'Review tests':focusRunId?'Run results':'Test setup') : page === 'connect' ? 'Add a project' :
+    page === 'ai-review' ? 'Pull request review' : page === 'project' ? 'Project' : page === 'runs' ? 'Run history' : page === 'requirements' ? 'System file' : page === 'report' ? 'AI review report' : 'Projects'
 
   return <>
     <a className="skip-link" href="#main-content" onClick={event => { event.preventDefault(); document.getElementById("main-content")?.focus() }}>Skip to content</a>
@@ -187,12 +181,12 @@ function App() {
     <main id="main-content" tabIndex={-1}>
       {!projectPage&&page!=='projects'&&page!==''&&<p className="eyebrow"><a href="#projects">Projects</a> / {title}</p>}
       <div className="row hero" style={projectPage?{position:'absolute',width:1,height:1,overflow:'hidden',clip:'rect(0 0 0 0)'}:undefined}><h1 tabIndex={-1} ref={heading}>{invalidRoute ? "Page not found" : title}</h1>{(page === '' || page === 'projects') && <a className="button" href="#connect">Add project →</a>}</div>
-      {!invalidRoute && (page==='ai-review'||page==='history') && <ProjectNavigation repo={project} active="ai-review"/>}
+      {!invalidRoute && page==='ai-review' && <ProjectNavigation repo={project} active="ai-review"/>}
       {invalidRoute && <p className="error">This page address is invalid. <a href="#projects">Return to repositories</a>.</p>}
       {!invalidRoute && (page==='projects'||page==='connect') && <div className="workspace-intro"><p className="page-help">{page==='projects'?"Your projects. Open one to generate tests, review them in plain language and see what fails and why.":"Add a project folder from this computer or a public GitHub repository."}</p></div>}
       {pending && <p role="status">Working… Your repository or report is being prepared.</p>}
       {error && <p className="error" role="alert">{error}</p>}
-      {error&&['projects','report','history','ai-review'].includes(page)&&<button className="button secondary" disabled={loading||pending||reviewing} onClick={()=>setRefreshVersion(v=>v+1)}>Retry loading page</button>}
+      {error&&['projects','report','ai-review'].includes(page)&&<button className="button secondary" disabled={loading||pending||reviewing} onClick={()=>setRefreshVersion(v=>v+1)}>Retry loading page</button>}
       {page==='projects'&&projectNotice&&<p className="notice" role="status">{projectNotice}</p>}
       {loading && <p role="status">Loading…</p>}
       {!loading && !error && (page === '' || page === 'projects' ) && repos.length === 0 && <Welcome/>}
@@ -232,8 +226,6 @@ function App() {
           </div>
         </>}
       </form>}
-      {!invalidRoute && page==='generated'&&<ProjectGeneratedTests key={hash} repo={project} views={providerViews}/>}
-      {!invalidRoute && (page === 'testing' || page === 'test-session') && <Workbench key={hash} repo={page === 'testing' ? project : undefined} sessionId={page === 'test-session' ? id : undefined} focusRunId={focusRunId}/>}
       {!invalidRoute && (page==='tests'||page==='execution') && <RepositoryExecution key={hash} repo={page==='tests'?project:undefined} profileId={page==='execution'?id:undefined} views={providerViews} focusRunId={focusRunId} focusSuiteId={focusSuiteId} templateId={page==='tests'&&focusRunId==='copy'?focusSuiteId:undefined}/>}
       {page==='projects'&&<div className="management-search"><label htmlFor="project-search" className="visually-hidden">Find a project</label><div className="row"><input id="project-search" type="search" value={projectSearch} onChange={e=>setProjectSearch(e.target.value)} placeholder="Search projects"/>{projectSearch&&<button className="button secondary small" onClick={()=>setProjectSearch('')}>Clear</button>}</div>{!loading&&!error&&repos.length>0&&!repos.some(r=>r.name.toLowerCase().includes(projectSearch.toLowerCase()))&&<p>No projects match this search. Clear the search to show your connected projects.</p>}</div>}
       {page==='projects'&&repos.filter(repo=>repo.name.toLowerCase().includes(projectSearch.toLowerCase())).map(repo => {
@@ -251,14 +243,6 @@ function App() {
       {!invalidRoute && page==='project' && <ProjectHome key={project} repo={project}/>}
       {!invalidRoute && page==='runs' && <ProjectRuns key={project} repo={project}/>}
       {!invalidRoute && page==='requirements' && <Requirements key={project} repo={project}/>}
-      {page === 'history' && !invalidRoute && <>
-        <div className="row section"><h2>{project}</h2><a className="button secondary" href={'#ai-review/'+encodeURIComponent(project)}>Review another pull request →</a></div>
-        {!loading && !error && saved.length === 0 && <p>No saved reports yet. Select a pull request to create your first report.</p>}
-        {saved.map(item => <article className="surface row" key={item.id}>
-          <div><h2>PR #{item.number} · {item.title}</h2><p>Saved change {item.head?.slice(0,7) || item.id.slice(0,8)} · Report {item.id.slice(0,8)}</p></div>
-          <a className="button" href={'#report/' + item.id}>Open review →</a>
-        </article>)}
-      </>}
       {page === 'ai-review' && !invalidRoute && <>
         <p className="page-help">The AI reads a pull request (a proposed code change on GitHub) and points out likely problems. This is advice, not a test result.</p>
         <div className="row section"><div><h2>{project}</h2><p>The 30 most recently updated pull requests.</p></div><button className="button secondary" disabled={pending || loading} onClick={() => setRefreshVersion(value => value + 1)}>Refresh list</button></div>
@@ -322,12 +306,7 @@ function App() {
           {report.ai_review?.result && <p className="result-scope">Reviewed the saved code changes only. These are AI suggestions; tests were not run by this review.</p>}
         </section>
         <details className="surface commits"><summary>Compared versions</summary><p>Base <code>{report.base}</code></p><p>Head <code>{report.head}</code></p></details>
-        <div className="grid">
-          <article className="surface code-panel"><h2>Changed code</h2><p className="muted">Removed lines are red. Added lines are green.</p><pre className="diff-view">{report.diff.split('\n').map((line,index) => <span className={line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ') || line.startsWith('@@') ? 'diff-header' : line.startsWith('+') ? 'diff-added' : line.startsWith('-') ? 'diff-removed' : ''} key={index}>{line || ' '}</span>)}</pre></article>
-          <article className="surface"><h2>Test and CI evidence</h2>{report.checks.map(check => <details key={check.version} open={check.status === 'Failed'}>
-            <summary>{check.version} · <strong className={check.status.toLowerCase()}>{check.status}</strong></summary><pre>{check.log}</pre>
-          </details>)}<p className="muted">{report.checks.length ? "Sample evidence from the GitHub demo fixture." : "Check results have not been imported. This report contains the GitHub diff and commits."}</p></article>
-        </div>
+        <article className="surface code-panel"><h2>Changed code</h2><p className="muted">Removed lines are red. Added lines are green.</p><pre className="diff-view">{report.diff.split('\n').map((line,index) => <span className={line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ') || line.startsWith('@@') ? 'diff-header' : line.startsWith('+') ? 'diff-added' : line.startsWith('-') ? 'diff-removed' : ''} key={index}>{line || ' '}</span>)}</pre></article>
       </>}
     </main>
   </>

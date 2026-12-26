@@ -2,15 +2,12 @@ import {ErrorNotice} from './ErrorNotice'
 import {useEffect,useState} from 'react'
 import {api} from './api'
 import type {ExecutionActivity,ExecutionProfile} from './executionTypes'
-import {StatusBadge,statusText,timeLabel,showRun} from './executionUi'
+import {StatusBadge,statusText,timeLabel} from './executionUi'
 import {ProjectActions} from './ProjectActions'
 import {ModelSelector} from './ModelSelector'
 import {VirtualBoard} from './VirtualBoard'
 import {JobProgress} from './JobProgress'
 import {runJob,waitForJob,type Job} from './jobs'
-
-export type ProjectRun={id:string;session_id:string;status:string;completed_at:string;sha:string;summary?:{total:number;passed:number;failed:number;blocked:number;skipped:number;not_run:number}|null}
-export type ProjectSummary={repo:string;suite_count:number;test_count:number;run_count:number;latest_run:ProjectRun|null;suites:{id:string;function:string;path:string;test_count:number;created_at:string}[];runs:ProjectRun[]}
 
 export function ProjectNavigation({repo,active,language}:{repo:string;active:'overview'|'tests'|'runs'|'ai-review'|'requirements';language?:string}){
   const encoded=encodeURIComponent(repo)
@@ -33,7 +30,6 @@ type Found={source:any;provider_id:string;discovery:any;accepted?:number}
 
 export function ProjectHome({repo}:{repo:string}){
   const [activity,setActivity]=useState<ExecutionActivity>()
-  const [profiles,setProfiles]=useState<ExecutionProfile[]>([])
   const [profile,setProfile]=useState<ExecutionProfile>()
   const [targets,setTargets]=useState<ModuleTarget[]>([])
   const [loading,setLoading]=useState(true)
@@ -69,7 +65,6 @@ export function ProjectHome({repo}:{repo:string}){
             setDescriptions(Object.fromEntries(list.flatMap(item=>(item.metadata?.scenarios||[]).map(sc=>[sc.name,sc.description]))))}).catch(()=>null)
         if(profRes.status==='fulfilled'&&profRes.value.length){
           const list=profRes.value
-          setProfiles([...list].reverse())
           const activeProf=list.find(p=>p.runs.length>0)||list[list.length-1]
           setProfile(activeProf)
           if(activeProf){
@@ -84,7 +79,6 @@ export function ProjectHome({repo}:{repo:string}){
     void load();return()=>{active=false}
   },[repo,version])
 
-  const encoded=encodeURIComponent(repo)
   const latestRun=profile?.runs.at(-1)
   const firmware=profile?.provider_id==='c-host'
   const latestSummary=latestRun?.summary
@@ -121,7 +115,7 @@ export function ProjectHome({repo}:{repo:string}){
       // A folder on this computer changes as people edit it: always test its current files.
       let activeProf=repo.startsWith('local/')?undefined:profile
       if(!activeProf){
-        setActionBusy('Step 1 of 3 · Reading the project and detecting its language and setup…')
+        setActionBusy('Reading the project and detecting its language and setup…')
         const targetRef = repo.startsWith('local/') ? 'local' : 'main'
         const disc=known||await api<Found>('executions/discover',{repo,ref:targetRef,provider_id:'auto',component:'.'},'POST')
         const defaultCfg = disc.discovery?.recommended_config || {
@@ -135,10 +129,6 @@ export function ProjectHome({repo}:{repo:string}){
         activeProf=await api<ExecutionProfile>('executions/profiles',{repo,requested_ref:targetRef,ref:targetRef,provider_id:disc.provider_id,config:defaultCfg},'POST')
         setProfile(activeProf)
       }
-      setActionBusy(activeProf.environment
-        ?'Step 2 of 3 · Generating draft tests module by module with the company model. Large projects can take several minutes…'
-        :activeProf.provider_id==='c-host'?'Step 2 of 3 · Checking that each firmware file builds with fake hardware, then generating draft tests. This can take several minutes…'
-        :'Step 2 of 3 · Installing dependencies into an isolated environment, then generating draft tests. This can take several minutes…')
       setActionBusy('')
       const updated=await runJob<ExecutionProfile&{draft_suite_id?:string}>('executions/profiles/'+activeProf.id+'/auto-pipeline',{profile_hash:activeProf.profile_hash,depth:chosenDepth},setJob as (j:Job)=>void)
       finishPipeline(updated)
@@ -150,7 +140,7 @@ export function ProjectHome({repo}:{repo:string}){
     setProfile(updated)
     if(updated.draft_suite_id){location.hash='#execution/'+updated.id+'/generate/'+updated.draft_suite_id;return}
     if(updated.error)setActionError(updated.error)
-    else setActionMessage('Environment ready. No modules are eligible for generation; run the existing tests from Environment & runs.')
+    else setActionMessage('Environment ready. No modules are eligible for generation; run the existing tests from Advanced → Environment & past runs.')
   }
 
   async function followPipeline(running:Job<ExecutionProfile&{draft_suite_id?:string}>){

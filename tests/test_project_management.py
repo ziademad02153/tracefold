@@ -21,19 +21,17 @@ class ProjectManagementTests(unittest.TestCase):
         self.engine = create_engine('sqlite://')
         m = MetaData()
         Table('projects', m, Column('repo', String, primary_key=True))
-        for name in ('reports', 'test_sessions', 'execution_profiles', 'execution_suites'):
+        for name in ('reports', 'execution_profiles', 'execution_suites'):
             Table(name, m, Column('id', String, primary_key=True), Column('repo', String), Column('state', String), Column('payload', JSON))
-        for name, parent in [('test_runs', 'session_id'), ('execution_runs', 'profile_id')]:
-            Table(name, m, Column('id', String, primary_key=True), Column(parent, String), Column('payload', JSON))
+        Table('execution_runs', m, Column('id', String, primary_key=True), Column('profile_id', String), Column('payload', JSON))
         Table('ai_reviews', m, Column('report_id', String, primary_key=True), Column('state', JSON))
         m.create_all(self.engine)
         self.tables = m.tables
         with self.engine.begin() as c:
             for repo in ('owner/remove', 'owner/keep'):
                 c.execute(self.tables['projects'].insert().values(repo=repo))
-                for name in ('reports', 'test_sessions', 'execution_profiles', 'execution_suites'):
+                for name in ('reports', 'execution_profiles', 'execution_suites'):
                     c.execute(self.tables[name].insert().values(id=repo+name, repo=repo, state='ready', payload={'source': 'unchanged'}))
-                c.execute(self.tables['test_runs'].insert().values(id=repo+'test', session_id=repo+'test_sessions', payload={}))
                 c.execute(self.tables['execution_runs'].insert().values(id=repo+'run', profile_id=repo+'execution_profiles', payload={}))
                 c.execute(self.tables['ai_reviews'].insert().values(report_id=repo+'reports', state={'status': 'completed'}))
         self.manager = ProjectManagement(self.engine)
@@ -86,14 +84,14 @@ class ProjectManagementTests(unittest.TestCase):
         self.assertEqual(self.manager.preview('owner/remove')['counts']['execution_runs'], 1)
 
     def test_unfinished_operations_block_deletion(self):
-        for name in ('execution_profiles', 'test_sessions'):
-            with self.engine.begin() as c:
-                c.execute(update(self.tables[name]).where(self.tables[name].c.repo == 'owner/remove').values(state='running'))
-            self.assertTrue(self.manager.preview('owner/remove')['busy'])
-            with self.assertRaises(HTTPException):
-                self.manager.remove('owner/remove', self.request())
-            with self.engine.begin() as c:
-                c.execute(update(self.tables[name]).where(self.tables[name].c.repo == 'owner/remove').values(state='ready'))
+        profiles = self.tables['execution_profiles']
+        with self.engine.begin() as c:
+            c.execute(update(profiles).where(profiles.c.repo == 'owner/remove').values(state='running'))
+        self.assertTrue(self.manager.preview('owner/remove')['busy'])
+        with self.assertRaises(HTTPException):
+            self.manager.remove('owner/remove', self.request())
+        with self.engine.begin() as c:
+            c.execute(update(profiles).where(profiles.c.repo == 'owner/remove').values(state='ready'))
         with self.engine.begin() as c:
             c.execute(update(self.tables['ai_reviews']).where(self.tables['ai_reviews'].c.report_id == 'owner/removereports').values(state={'status': 'running'}))
         self.assertTrue(self.manager.preview('owner/remove')['busy'])
@@ -157,7 +155,9 @@ class ProjectManagementHTTPTests(unittest.TestCase):
                         time.sleep(.1)
                 else:
                     self.fail('Isolated application did not become ready')
-                repo = 'tracefold-demo/retry-service'
+                project = Path(folder)/'retry-service'
+                project.mkdir()
+                repo = 'local/retry-service'
                 # A page on another site cannot change anything, and another host name (DNS rebinding) is refused.
                 for headers in ({'Origin': 'https://attacker.example'}, {'Host': 'attacker.example'}):
                     foreign = Request(base+'/api/projects', data=json.dumps({'repo': repo}).encode(),
@@ -167,12 +167,14 @@ class ProjectManagementHTTPTests(unittest.TestCase):
                     self.assertEqual(failure.exception.code, 403)
                     failure.exception.close()
                 self.assertEqual(request('/api/projects'), [])
-                request('/api/projects', {'repo': repo})
+                request('/api/projects', {'repo': str(project)})
                 spec = base64.b64encode('REQ-1 Retries shall stop after 3 attempts.'.encode()).decode()
                 document = request('/api/requirements', {'repo': repo, 'name': 'spec.txt', 'content_base64': spec})
                 self.assertEqual([r['id'] for r in document['rules']], ['REQ-1'])
                 self.assertEqual(request('/api/requirements/trace?repo='+repo)['accepted'], 0)
-                # Case-insensitive reconnect succeeds without a real GitHub call.
+                # Adding the same folder again opens the same project.
+                self.assertEqual(request('/api/projects', {'repo': str(project)})['name'], repo)
+                # A name typed with other letter case is the same project, without asking GitHub.
                 self.assertEqual(request('/api/projects', {'repo': repo.upper()})['name'], repo)
                 self.assertEqual(len(request('/api/projects')), 1)
                 preview = request('/api/projects/deletion-preview?repo='+repo)
@@ -188,7 +190,7 @@ class ProjectManagementHTTPTests(unittest.TestCase):
                     request('/api/projects/deletion-preview?repo='+repo)
                 self.assertEqual(failure.exception.code, 404)
                 failure.exception.close()
-                request('/api/projects', {'repo': repo})
+                request('/api/projects', {'repo': str(project)})
                 self.assertEqual(request('/api/requirements?repo='+repo), [])  # deleted with the project
             finally:
                 if os.name == 'nt':

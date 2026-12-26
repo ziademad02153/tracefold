@@ -64,7 +64,7 @@ class SavedReviewTests(unittest.TestCase):
         with self.engine.begin() as connection:
             connection.execute(app.reports.insert().values(
                 id="test-report", repo="test/repo", snapshot={
-                    "number":1, "title":"Change", "diff":DIFF, "base":"base", "head":"head", "checks":[],
+                    "number":1, "title":"Change", "diff":DIFF, "base":"base", "head":"head",
                 }
             ))
 

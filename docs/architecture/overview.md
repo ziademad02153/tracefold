@@ -15,7 +15,7 @@ React workspace → FastAPI adapters → ExecutionService
                                              ├── isolated pip preparation
                                              └── pinned native pytest executor
 
-Advisory PR review and earlier focused file/function tooling remain separate paths.
+Advisory PR review remains a separate path.
 ```
 
 ## Responsibilities
@@ -62,13 +62,13 @@ Native case IDs/phases, configuration and artifacts return through the provider.
 - Exporting approved tests writes only inside the chosen folder, never overwrites a different existing file, and refuses unapproved suites. Export to GitHub works on a `tracefold/` branch, updates only files it created and opens a pull request whose text states the latest real run result.
 - One Python/pip/pytest provider with two execution targets. Docker (Python 3.11/Linux, offline, non-root) is the sandbox. Without Docker, each distinct runtime/dependency set gets its own virtualenv under the data folder ([local_environment.py](../../providers/local_environment.py)). Test processes get a minimal environment without credentials, but run with the operator's permissions: this mode isolates dependencies and is **not** a security sandbox. Run untrusted code only in Docker mode.
 - The automated pipeline prepares the environment and produces a **draft** suite only. It never approves its own output; an engineer approves the exact hash before anything runs.
-- Long operations (pipeline, generation, review, failure analysis) are background jobs ([jobs.py](../../execution_core/jobs.py)) with persisted progress and results; a restart marks unfinished jobs interrupted. Jobs run in a bounded in-process pool: there is no separate worker service or cancellation yet.
+- Long operations (pipeline, generation, review, failure analysis) are background jobs ([jobs.py](../../execution_core/jobs.py)) with persisted progress and results; a restart marks unfinished jobs interrupted. Jobs run in a bounded in-process pool and can be stopped from the page; there is no separate worker service yet.
 - Every draft file is executed before review ([python_quality.py](../../providers/python_quality.py)). Tests that crash in their own code are repaired (two rounds) or removed; tests that disagree with the code are kept and assessed. Failure assessments use a separate judging model plus a step-by-step execution trace ([step_trace.py](../../providers/step_trace.py)); they are advisory and stored apart from native evidence.
 - Generation runs one module per model call, each with its own time budget. Modules that fail validation are listed in the draft's `skipped_modules` rather than silently dropped.
 - No automatic uv/Poetry/workspace/service/GPU/device orchestration.
 - Generation uses bounded selected modules and one-hop context, not a complete repository dependency graph. Structural checks do not establish semantic test quality.
 - Native evidence is bounded inline text; large/binary artifacts require storage/contract evolution.
-- Jobs are synchronous; durable scheduling/cancellation, aggregate quotas and preparation disk limits remain open for shared use.
+- Durable scheduling, aggregate quotas and preparation disk limits remain open for shared use.
 - The source connector is public GitHub only. Runtime-neutral contracts do not imply private/source-host support.
 - Default source bounds: 16 MB compressed, 64 MB expanded, 5,000 files, 8 MB/file. Case limit: 5,000.
 - Default worker bounds: 1 GB/2 CPUs/128 PIDs, 256 MB temporary space, preparation 360 seconds, repository execution 120 seconds. These are policies, not capacity guarantees.

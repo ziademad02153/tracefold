@@ -41,7 +41,6 @@ UNDEFINED = re.compile(r"undefined reference to [`']([^'`]+)'")
 MULTIPLE = re.compile(r"multiple definition of [`']([^'`]+)'")
 MISSING_HEADER = re.compile(r'fatal error: ([^:\n]+): No such file or directory')
 UNITY_LINE = re.compile(r'^(.*?):(\d+):(\w+):(PASS|FAIL|IGNORE)(?::\s?(.*))?$', re.M)
-SANITIZER = re.compile(r'(==\d+==ERROR: AddressSanitizer: .*|runtime error: .*)')
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
 LIBRARY_PREFIXES = ('Unity', 'UNITY_', 'unity', 'setUp', 'tearDown', 'main', '__gcov', '__asan', '__ubsan', '_GLOBAL', 'fff', 'tf_')
 
@@ -310,8 +309,6 @@ static inline uint32_t __get_FPSCR(void) { return 0u; }
 static inline void __set_FPSCR(uint32_t v) { (void)v; }
 #endif
 '''
-
-CPU_C = '#include "cmsis_compiler.h"\ntf_cpu_t tf_cpu;\n'
 
 AVR_SFR = r'''
 /* The toolchain's definitions, with register access redirected to an ordinary array on the host. */

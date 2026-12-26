@@ -6,10 +6,10 @@ import unittest
 
 from execution_core.contracts import Snapshot,Policy,reconcile
 from providers.python_repository import PythonRepositoryProvider
-from test_runner import runner_status
+from tests import image_ready
 
 
-@unittest.skipUnless(runner_status()['ready'],'Start Docker and build the bootstrap runner.')
+@unittest.skipUnless(image_ready('tracefold-pytest:1'),'Start Docker and build the bootstrap runner.')
 class RepositorySuiteRunnerTests(unittest.TestCase):
     def test_overlay_uses_project_imports_fixtures_and_reports_incomplete_execution(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -23,6 +23,7 @@ class RepositorySuiteRunnerTests(unittest.TestCase):
             provider=PythonRepositoryProvider()
             config=provider.validate(source,{'install_project':False,'pythonpath':['src']})
             environment=provider.prepare(source,config,Policy())
+            self.addCleanup(provider.release_environment,environment)
             code='from pilot.calc import double\ndef test_zero(): assert double(0)==0\ndef test_one(): assert double(1)==2\ndef test_fixture(amount): assert double(amount)==8\n'
             proposal=provider.validate_suite(source,config,{'files':[{'path':'tests/test_tracefold_overlay.py','content':code}],
                 'metadata':{'test_directory':'tests','context':{'selected':[{'module':'pilot.calc'}]}}},'overlay')

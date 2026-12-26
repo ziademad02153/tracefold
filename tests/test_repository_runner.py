@@ -6,10 +6,10 @@ from pathlib import Path
 
 from execution_core.contracts import Policy,ProviderError,Snapshot,reconcile
 from providers.python_repository import PythonRepositoryProvider
-from test_runner import runner_status
+from tests import image_ready
 
 
-@unittest.skipUnless(runner_status()['ready'],'Start Docker and build the bootstrap runner.')
+@unittest.skipUnless(image_ready('tracefold-pytest:1'),'Start Docker and build the bootstrap runner.')
 class RepositoryRunnerTests(unittest.TestCase):
     def test_real_package_plugin_parametrization_outcomes_and_timeout(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -60,6 +60,7 @@ def test_slow(): time.sleep(3); assert True
             provider=PythonRepositoryProvider()
             config=provider.validate(source,{'packages':['pytest==8.3.5','pytest-mock==3.14.0'],'plugins':['pytest_mock']})
             environment=provider.prepare(source,config,Policy())
+            self.addCleanup(provider.release_environment,environment)
             self.assertEqual(environment['status'],'ready')
             result=reconcile(provider.execute(source,config,environment,Policy()),Policy())
             self.assertEqual(result['summary']['total'],10)

@@ -1,6 +1,6 @@
 # Contributing to Tracefold
 
-Start with [the engineering index](docs/README.md) and [developer guide](docs/development.md). The root README describes the product; what is supported today is listed in its "Supported today" section.
+Start with [the engineering index](docs/README.md) and [developer guide](docs/development.md). The root README describes the product; what is supported today is listed under [What gets tested](README.md#what-gets-tested).
 
 ## Changes
 

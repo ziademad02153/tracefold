@@ -43,20 +43,19 @@ class ProjectManagement:
         self.engine = engine
         metadata = MetaData()
         self.tables = {name: Table(name, metadata, autoload_with=engine) for name in (
-            'projects', 'reports', 'ai_reviews', 'test_sessions', 'test_runs',
-            'execution_profiles', 'execution_suites', 'execution_runs')}
+            'projects', 'reports', 'ai_reviews', 'execution_profiles', 'execution_suites', 'execution_runs')}
 
     def inventory(self, connection, repo):
         t = self.tables
         if connection.scalar(select(t['projects'].c.repo).where(t['projects'].c.repo == repo)) is None:
             raise HTTPException(404, 'Project was not found. It may already have been deleted.')
         rows = {}
-        for name in ('reports', 'test_sessions', 'execution_profiles', 'execution_suites'):
+        for name in ('reports', 'execution_profiles', 'execution_suites'):
             rows[name] = connection.execute(select(t[name]).where(t[name].c.repo == repo)).mappings().all()
         ids = {name: [r['id'] for r in items] for name, items in rows.items()}
-        for name, parent, key in [('ai_reviews', 'reports', 'report_id'), ('test_runs', 'test_sessions', 'session_id'), ('execution_runs', 'execution_profiles', 'profile_id')]:
+        for name, parent, key in [('ai_reviews', 'reports', 'report_id'), ('execution_runs', 'execution_profiles', 'profile_id')]:
             rows[name] = connection.execute(select(t[name]).where(t[name].c[key].in_(ids[parent]))).mappings().all()
-        busy = any(r['state'] in ('running', 'preparing', 'generating') for name in ('test_sessions', 'execution_profiles') for r in rows[name])
+        busy = any(r['state'] in ('running', 'preparing', 'generating') for r in rows['execution_profiles'])
         busy = busy or any(r['state'].get('status') == 'running' for r in rows['ai_reviews'])
         serial = {name: sorted((dict(r) for r in items), key=lambda r: str(r.get('id', r.get('report_id')))) for name, items in rows.items()}
         fingerprint = sha256(json.dumps(serial, sort_keys=True, default=str).encode()).hexdigest()
@@ -75,7 +74,7 @@ class ProjectManagement:
                 raise HTTPException(409, 'This project has an unfinished operation. Resolve it before deleting the project.')
             if preview['inventory'] != request.inventory:
                 raise HTTPException(409, 'Project activity changed. Reload the deletion summary before confirming.')
-            for name in ('ai_reviews', 'test_runs', 'execution_runs', 'execution_suites', 'execution_profiles', 'test_sessions', 'reports'):
+            for name in ('ai_reviews', 'execution_runs', 'execution_suites', 'execution_profiles', 'reports'):
                 key = 'report_id' if name == 'ai_reviews' else 'id'
                 connection.execute(delete(self.tables[name]).where(self.tables[name].c[key].in_([r[key] for r in rows[name]])))
             connection.execute(delete(self.tables['projects']).where(self.tables['projects'].c.repo == repo))
